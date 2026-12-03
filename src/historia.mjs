@@ -11,6 +11,7 @@ import { vozElevenLabs } from "./voz.mjs";
 import { conferir } from "./conferencia.mjs";
 import { progresso, enviarArquivo } from "./api.mjs";
 import { srtDaTimeline, medirFalasNativas } from "./historia-legendas.mjs";
+import { linhasCartela, renderizarCartela, renderizarImagem } from "./cenas-estaticas.mjs";
 
 const FONTES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../fonts");
 const FONTE = path.join(FONTES, "Inter-Bold.otf");
@@ -27,16 +28,7 @@ const CARTELA_FINAL_SHORT = "A história completa está no canal e em fuipergunt
 const nCena = (c, i) => (/^\d+$/.test(String(c.id)) ? Number(c.id) : i + 1);
 const segura = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, "_");
 
-function quebrar(texto, max) {
-  const linhas = [];
-  let atual = "";
-  for (const p of String(texto).split(/\s+/)) {
-    if ((atual + " " + p).trim().length > max && atual) { linhas.push(atual); atual = p; }
-    else atual = (atual + " " + p).trim();
-  }
-  if (atual) linhas.push(atual);
-  return linhas.join("\n");
-}
+function quebrar(texto, max) { return linhasCartela(texto, max).join("\n"); }
 
 /** Gera as vozes de todas as falas e devolve o plano da história (sem GPU). */
 export async function prepararHistoria(pedido, pasta) {
@@ -47,13 +39,14 @@ export async function prepararHistoria(pedido, pasta) {
   const plano = [];
   for (let i = 0; i < cenas.length; i++) {
     const c = cenas[i];
-    if (c.voz_nativa && c.tipo !== "cartela") {
+    if (c.voz_nativa && c.tipo === "clipe") {
       // Voz gerada pelo próprio LTX junto com o clipe (boca sincronizada): o áudio vem do clipe e a fala vira só legenda.
       const d = Math.min(CLIPE_MAX + 0.5, Math.max(2, Number(c.duracao_clipe_s || c.duracao_s) || 5));
       const falas = (c.falas || []).map((f) => ({ arquivo: null, nativa: true, dur: Math.max(0.5, d - 0.5), inicio: 0.25,
         texto: f.texto || "", falante: f.falante || "" }));
       plano.push({ id: String(c.id), n: nCena(c, i), tipo: "clipe", falas, durClipe: d, durCena: d, congelado: 0, voz_nativa: true,
-        imagem_url: c.imagem_url, prompt: c.prompt_movimento, clipe_url: c.clipe_url, clipePronto: !!c.clipe_url });
+        imagem_url: c.imagem_url, prompt: c.prompt_movimento, clipe_url: c.clipe_url, clipePronto: !!c.clipe_url,
+        corte_inicio_s: Number(c.corte_inicio_s ?? 0), corte_fim_s: c.corte_fim_s === undefined ? undefined : Number(c.corte_fim_s), duracao_s: c.duracao_s === undefined ? undefined : Number(c.duracao_s) });
       continue;
     }
     const falas = [];
@@ -69,13 +62,15 @@ export async function prepararHistoria(pedido, pasta) {
     }
     const audio = falas.reduce((s, f) => s + f.dur, 0) + ENTRE_FALAS * Math.max(0, falas.length - 1);
     const precisa = falas.length ? ENTRADA + audio + 0.3 : 0; // = falas + 0,6 s
-    const tipo = c.tipo === "cartela" ? "cartela" : "clipe";
+    const tipo = ["cartela", "imagem"].includes(c.tipo) ? c.tipo : "clipe";
+    if (tipo === "imagem" && (!c.imagem_url || !(Number(c.duracao_s) > 0))) throw new Error(`cena ${c.id}: imagem requer URL e duração`);
     const durClipe = tipo === "clipe" ? Math.min(CLIPE_MAX, Math.max(CLIPE_MIN, precisa)) : 0;
     // Cena com fala dura o tempo da fala (+ respiros), mesmo que o clipe seja mais longo: o clipe é cortado.
     // Antes a cena nunca ficava menor que o clipe (mín. 5 s) e falas curtas deixavam 1,5–3 s de silêncio.
-    const durCena = tipo === "clipe" ? (falas.length ? Math.max(CENA_MIN, precisa) : durClipe) : falas.length ? Math.max(3, precisa) : 3;
+    const durCena = tipo === "clipe" ? (falas.length ? Math.max(CENA_MIN, precisa) : durClipe) : Number(c.duracao_s) > 0 ? Number(c.duracao_s) : falas.length ? Math.max(3, precisa) : 3;
     plano.push({ id: String(c.id), n: nCena(c, i), tipo, falas, durClipe, durCena, congelado: Math.max(0, durCena - durClipe),
-      imagem_url: c.imagem_url, prompt: c.prompt_movimento, texto_cartela: c.texto_cartela, clipe_url: c.clipe_url, clipePronto: !!c.clipe_url });
+      imagem_url: c.imagem_url, ken_burns: c.ken_burns ?? true, prompt: c.prompt_movimento, texto_cartela: c.texto_cartela, clipe_url: c.clipe_url, clipePronto: !!c.clipe_url,
+      corte_inicio_s: Number(c.corte_inicio_s ?? 0), corte_fim_s: c.corte_fim_s === undefined ? undefined : Number(c.corte_fim_s), duracao_s: c.duracao_s === undefined ? undefined : Number(c.duracao_s) });
   }
   return { plano, custo_voz: custo };
 }
@@ -88,25 +83,32 @@ export const trabalhosGpu = (pedido, plano) =>
   }));
 
 async function segmentoCartela(texto, d, pasta, nome) {
-  const txt = path.join(pasta, `${nome}.txt`);
-  const vert = H > W;
-  fs.writeFileSync(txt, quebrar(texto, vert ? 16 : 30));
-  const saida = path.join(pasta, `${nome}.mp4`);
-  // no vertical a tela é muito maior que o texto: uma faixa colorida evita "tela preta" e dá destaque
-  const faixa = vert ? `drawbox=x=0:y=ih*0.3:w=iw:h=ih*0.4:color=0x7c3aed@0.22:t=fill,` : "";
-  await ffmpeg([
-    "-f", "lavfi", "-i", `color=c=0x0f0f14:s=${W}x${H}:r=${FPS}:d=${d.toFixed(3)}`,
-    "-vf", `${faixa}drawtext=fontfile=${FONTE}:textfile=${txt}:fontcolor=white:fontsize=${vert ? 84 : 60}:line_spacing=16:text_align=C:x=(w-text_w)/2:y=(h-text_h)/2,` +
-      `fade=t=in:st=0:d=${FADE},fade=t=out:st=${(d - FADE).toFixed(3)}:d=${FADE},format=yuv420p`,
-    "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", String(FPS), saida,
-  ]);
-  return saida;
+  return renderizarCartela(texto, d, pasta, nome, { W, H, FPS, FONTE, FADE });
+}
+
+/** Trecho realmente utilizado; nunca estende o clipe. em_s das falas/efeitos passa a contar deste início. */
+export function calcularCorteClipe(real, c = {}) {
+  if (!Number.isFinite(real) || real <= 0) throw new Error("duração real do clipe inválida");
+  const inicio = Number(c.corte_inicio_s ?? 0);
+  const fimInformado = c.corte_fim_s === undefined ? undefined : Number(c.corte_fim_s);
+  const durInformada = c.duracao_s === undefined ? undefined : Number(c.duracao_s);
+  if (!Number.isFinite(inicio) || inicio < 0) throw new Error("corte_inicio_s inválido");
+  if (inicio >= real) throw new Error(`corte_inicio_s ${inicio} está além do fim do clipe (${real} s)`);
+  if (fimInformado !== undefined && (!Number.isFinite(fimInformado) || fimInformado <= inicio)) throw new Error("corte_fim_s deve ser maior que corte_inicio_s");
+  if (durInformada !== undefined && (!Number.isFinite(durInformada) || durInformada <= 0)) throw new Error("duracao_s deve ser positiva");
+  const fimPedido = fimInformado ?? (durInformada === undefined ? undefined : inicio + durInformada);
+  const fim = fimInformado !== undefined ? Math.min(real, fimInformado)
+    : durInformada !== undefined && durInformada < real ? Math.min(real, inicio + durInformada) : real;
+  if (!(fim > inicio)) throw new Error("corte resultou em trecho vazio");
+  return { inicio, fim, duracao: fim - inicio,
+    aviso: fimPedido !== undefined && fimPedido > real + 0.001 ? `trecho pedido até ${fimPedido.toFixed(3)} s; clipe termina em ${real.toFixed(3)} s, sem alongamento` : null };
 }
 
 // Clipe LTX + congelamento do último quadro com zoom lento quando a fala passa de 10 s.
 async function segmentoClipe(clipe, c, pasta, nome) {
   const saida = path.join(pasta, `${nome}.mp4`);
   const base = `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},fps=${FPS},setsar=1`;
+  const busca = [];
   if (c.congelado > 0.05) {
     const quadro = path.join(pasta, `${nome}-ultimo.png`);
     await ffmpeg(["-sseof", "-0.1", "-i", clipe, "-frames:v", "1", "-update", "1", quadro]);
@@ -120,15 +122,18 @@ async function segmentoClipe(clipe, c, pasta, nome) {
     ]);
     const lista = path.join(pasta, `${nome}-lista.txt`);
     const parte1 = path.join(pasta, `${nome}-p1.mp4`);
-    await ffmpeg(["-i", clipe, "-t", c.durClipe.toFixed(3), "-vf", `${base},format=yuv420p`, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", parte1]);
+    await ffmpeg([...busca, "-i", clipe, "-t", c.durClipe.toFixed(3), "-vf", `${base},format=yuv420p`, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", parte1]);
     fs.writeFileSync(lista, `file '${parte1}'\nfile '${cong}'\n`);
     const junto = path.join(pasta, `${nome}-junto.mp4`);
     await ffmpeg(["-f", "concat", "-safe", "0", "-i", lista, "-c", "copy", junto]);
     clipe = junto;
   }
+  const limita = c.corteAplicado
+    ? `trim=start=${c.corte_inicio_s.toFixed(3)}:end=${c.corte_fim_s.toFixed(3)},setpts=PTS-STARTPTS,`
+    : `tpad=stop_mode=clone:stop_duration=1,trim=duration=${c.durCena.toFixed(3)},`;
   await ffmpeg([
-    "-i", clipe, "-t", c.durCena.toFixed(3),
-    "-vf", `${base},tpad=stop_mode=clone:stop_duration=1,trim=duration=${c.durCena.toFixed(3)},` +
+    ...busca, "-i", clipe, "-t", c.durCena.toFixed(3),
+    "-vf", `${c.corteAplicado ? limita + base + "," : base + "," + limita}` +
       `fade=t=in:st=0:d=${FADE},fade=t=out:st=${(c.durCena - FADE).toFixed(3)}:d=${FADE},format=yuv420p`,
     "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", String(FPS), saida,
   ]);
@@ -140,7 +145,8 @@ async function audioCena(c, pasta, nome) {
   const saida = path.join(pasta, `${nome}.wav`);
   if (c.voz_nativa && c.arquivoClipe) {
     try {
-      await ffmpeg(["-i", c.arquivoClipe, "-vn", "-af", "aresample=44100,apad", "-t", c.durCena.toFixed(3), "-ar", "44100", "-ac", "2", saida],
+      const limiteAudio = c.corteAplicado ? `atrim=start=${c.corte_inicio_s.toFixed(3)}:end=${c.corte_fim_s.toFixed(3)},` : "";
+      await ffmpeg(["-i", c.arquivoClipe, "-vn", "-af", `${limiteAudio}asetpts=PTS-STARTPTS,aresample=44100,apad`, "-t", c.durCena.toFixed(3), "-ar", "44100", "-ac", "2", saida],
         { timeoutMin: 3 });
       return saida;
     } catch (e) {
@@ -223,15 +229,16 @@ export async function montarTrilhas(trilhas, tempos, total, pasta) {
   for (let i = 0; i < trilhas.length; i++) {
     const tr = trilhas[i];
     const a = idx(tr.de), b = idx(tr.ate);
-    if (a < 0 || b < 0 || !tr.url) { log(`trilha ${i + 1}: cena ${tr.de}–${tr.ate} não encontrada; ignorada`); continue; }
-    const ini = i === 0 ? 0 : Math.max(0, tempos[a].inicio - XF_TRILHA / 2);
-    const fim = i === trilhas.length - 1 ? total : Math.min(total, tempos[b].fim + XF_TRILHA / 2);
+    if (a < 0 || b < a || !tr.url) throw new Error(`trilha ${i + 1}: intervalo ${tr.de}–${tr.ate} inválido`);
+    const ini = Math.max(0, tempos[a].inicio - (i > 0 ? XF_TRILHA / 2 : 0));
+    const fim = Math.min(total, tempos[b].fim + (i < trilhas.length - 1 ? XF_TRILHA / 2 : 0));
+    log(`trilha ${i + 1}: ${tr.de}–${tr.ate} ${ini.toFixed(3)}–${fim.toFixed(3)} s (inclui cartelas/imagens)`);
     const bruto = path.join(pasta, `trilha-${i}`);
     await baixar(tr.url, bruto);
     const d = fim - ini;
     const loop = await trilhaComLoop(bruto, d + 0.5, pasta, `trilha-${i}`);
     const saida = path.join(pasta, `trilha-${i}.wav`);
-    const fin = i === 0 ? 0.05 : XF_TRILHA, fout = i === trilhas.length - 1 ? 1.5 : XF_TRILHA;
+    const fin = Math.min(d / 2, i === 0 ? 0.05 : XF_TRILHA), fout = Math.min(d / 2, i === trilhas.length - 1 ? 1.5 : XF_TRILHA);
     const ms = Math.round(ini * 1000);
     await ffmpeg(["-i", loop, "-af",
       `atrim=0:${d.toFixed(3)},asetpts=PTS-STARTPTS,aformat=channel_layouts=stereo,volume=${Number(tr.volume_db ?? 0)}dB,` +
@@ -248,15 +255,18 @@ export async function montarTrilhas(trilhas, tempos, total, pasta) {
   return saida;
 }
 
-const SFX = {
+export const SFX = {
   plim: ["0.35*(sin(2*PI*2093*t)+0.6*sin(2*PI*3136*t))*exp(-7*t)", 0.7],
   ding: ["0.4*(sin(2*PI*1318.5*t)+0.5*sin(2*PI*2637*t))*exp(-4*t)", 1.0],
-  tuc: ["0.9*sin(2*PI*(140-60*t)*t)*exp(-28*t)", 0.18],
+  // Toque curto em bola de borracha/plástico: grave removido, "ploque" infantil sintetizado, 200 ms.
+  tuc: ["0.42*sin(2*PI*(520-900*t)*t)*exp(-24*t)+0.10*sin(2*PI*1500*t)*exp(-60*t)", 0.20],
   pop: ["0.6*sin(2*PI*(350+2600*t)*t)*exp(-22*t)", 0.16],
   plunc: ["0.45*sin(2*PI*(520-380*t)*t)*exp(-2.5*t)", 0.9],
   passos: ["0.5*sin(2*PI*110*t)*(exp(-30*mod(t,0.32)))*lt(t,1.28)", 1.3],
   assinatura: ["0.35*(sin(2*PI*523.25*t)*exp(-5*t)*lt(t,0.3)+sin(2*PI*659.25*(t-0.3))*exp(-5*(t-0.3))*gte(t,0.3)*lt(t,0.6)+sin(2*PI*783.99*(t-0.6))*exp(-3*(t-0.6))*gte(t,0.6))", 1.8],
 };
+
+export const volumePadraoEfeito = (tipo) => tipo === "tuc" ? -10 : -6; // tuc: 4 dB mais leve
 
 export async function montarEfeitos(efeitos, tempos, total, pasta) {
   const partes = [];
@@ -269,7 +279,7 @@ export async function montarEfeitos(efeitos, tempos, total, pasta) {
     const ms = Math.round(t0 * 1000);
     const saida = path.join(pasta, `sfx-${i}.wav`);
     await ffmpeg(["-f", "lavfi", "-i", `aevalsrc='${def[0]}':s=44100:d=${def[1]}`, "-af",
-      `volume=${Number(ef.volume_db ?? -6)}dB,aformat=channel_layouts=stereo,adelay=${ms}|${ms},apad`,
+      `volume=${Number(ef.volume_db ?? volumePadraoEfeito(ef.tipo))}dB,aformat=channel_layouts=stereo,adelay=${ms}|${ms},apad`,
       "-t", total.toFixed(3), "-ar", "44100", "-ac", "2", saida], { timeoutMin: 2 });
     partes.push(saida);
   }
@@ -377,7 +387,7 @@ export async function montarHistoria(pedido, plano, clipes, pasta, extras = {}) 
   const vertical = e.aspecto === "9:16";
   [W, H] = vertical ? [1080, 1920] : [1280, 720];
   const regras = [];
-  const segs = [], auds = [], legendas = [], tempos = [], parados = [], timelineFalas = [];
+  const segs = [], auds = [], legendas = [], tempos = [], parados = [], timelineFalas = [], avisos = [];
   let aberturaS = 0;
   let t = 0;
   await progresso(pedido.id, "montagem", 70, `Montando ${plano.length} cenas`);
@@ -389,6 +399,10 @@ export async function montarHistoria(pedido, plano, clipes, pasta, extras = {}) 
     if (c.tipo === "cartela") {
       seg = await segmentoCartela(c.texto_cartela || "", c.durCena, pasta, nome);
       parados.push({ inicio: t, fim: t + c.durCena });
+    } else if (c.tipo === "imagem") {
+      const arquivo = await baixar(c.imagem_url, path.join(pasta, `${nome}-imagem`));
+      seg = await renderizarImagem(arquivo, c.durCena, pasta, nome, c.ken_burns, { W, H, FPS, FADE });
+      parados.push({ inicio: t, fim: t + c.durCena }); // imagem parada é intencional
     } else {
       const arq = clipes.get(c.id);
       if (!arq) throw new Error(`cena ${c.id}: clipe não foi gerado pela GPU`);
@@ -396,29 +410,52 @@ export async function montarHistoria(pedido, plano, clipes, pasta, extras = {}) 
       // Clipe gerado antes (API de geração) pode ter duração prevista por estimativa: com até 1 s de
       // diferença, a cena se ajusta ao clipe real (mais curto → congela o fim; mais longo → a cena cresce).
       const previsto = c.durClipe;
-      if (c.voz_nativa) {
-        c.durClipe = c.durCena = Math.min(real, CLIPE_MAX + 0.5);
-        c.congelado = 0;
-        c.arquivoClipe = arq;
-        for (const f of c.falas) f.dur = Math.max(0.5, c.durCena - 0.5);
-      } else if (c.clipePronto && Math.abs(real - previsto) <= 1) {
-        c.durClipe = Math.min(real, CLIPE_MAX + 0.5);
-        if (!c.falas.length) c.durCena = c.durClipe; // sem fala: a cena acompanha o clipe
-        c.congelado = Math.max(0, c.durCena - c.durClipe);
+      const pediuCorte = Number(c.corte_inicio_s ?? 0) > 0 || c.corte_fim_s !== undefined || c.duracao_s !== undefined;
+      if (pediuCorte) {
+        const corte = calcularCorteClipe(real, c);
+        c.corteAplicado = true;
+        c.corte_inicio_s = corte.inicio;
+        c.corte_fim_s = corte.fim;
+        c.durClipe = c.durCena = corte.duracao;
+        c.congelado = 0; // corte explícito nunca ganha preenchimento/congelamento
+        if (c.voz_nativa) {
+          c.arquivoClipe = arq;
+          for (const f of c.falas) f.dur = Math.max(0.5, c.durCena - 0.5);
+        }
+        log(`corte cena ${c.id}: inicio=${corte.inicio.toFixed(3)} fim=${corte.fim.toFixed(3)} duracao_real_clipe=${real.toFixed(3)}`);
+        if (corte.aviso) { avisos.push(`cena ${c.id}: ${corte.aviso}`); log(`aviso corte cena ${c.id}: ${corte.aviso}`); }
+        regras.push({ regra: `clipe_corte_cena_${c.id}`, ok: true, detalhe: `${corte.inicio.toFixed(2)}–${corte.fim.toFixed(2)} s de ${real.toFixed(2)} s` });
+      } else {
+        if (c.voz_nativa) {
+          c.durClipe = c.durCena = Math.min(real, CLIPE_MAX + 0.5);
+          c.congelado = 0;
+          c.arquivoClipe = arq;
+          for (const f of c.falas) f.dur = Math.max(0.5, c.durCena - 0.5);
+        } else if (c.clipePronto && Math.abs(real - previsto) <= 1) {
+          c.durClipe = Math.min(real, CLIPE_MAX + 0.5);
+          if (!c.falas.length) c.durCena = c.durClipe; // sem fala: a cena acompanha o clipe
+          c.congelado = Math.max(0, c.durCena - c.durClipe);
+        }
+        const ok = Math.abs(real - c.durClipe) <= 0.15;
+        regras.push({ regra: `clipe_duracao_cena_${c.id}`, ok, detalhe: `${real.toFixed(2)} s (previsto ${previsto.toFixed(2)} s)` });
       }
-      const ok = Math.abs(real - c.durClipe) <= 0.15;
-      regras.push({ regra: `clipe_duracao_cena_${c.id}`, ok, detalhe: `${real.toFixed(2)} s (previsto ${previsto.toFixed(2)} s)` });
       seg = await segmentoClipe(arq, c, pasta, nome);
       if (c.congelado > 0.05) parados.push({ inicio: t + c.durClipe, fim: t + c.durCena });
     }
     c.durCena = await duracao(seg); // duração real do segmento final
     segs.push(seg);
-    auds.push(await audioCena(c, pasta, nome));
+    const audio = await audioCena(c, pasta, nome);
+    auds.push(audio);
+    if (c.voz_nativa && e.legenda_gravada === true && !c.falas.some(f => f.texto?.trim())) {
+      const aviso = `cena ${c.id}: legenda solicitada sem transcrição; informe falas`; avisos.push(aviso);
+      regras.push({ regra: `legenda_texto_cena_${c.id}`, ok: false, detalhe: aviso }); log(aviso);
+    }
     if (c.voz_nativa) {
+      c.arquivoAudioCena = audio; // já cortado: os tempos detectados começam no início do trecho
       try { await medirFalasNativas(c); } catch (err) { log(`legenda: ${String(err?.message || err)}; usando tempo estimado`); }
     }
     for (const f of c.falas) timelineFalas.push({ cena: c.id, falante: f.falante, texto: f.texto, inicio_s: t + (f.inicio || 0), fim_s: Math.min(t + c.durCena, t + (f.inicio || 0) + (f.dur || c.durCena)), timing_origem: f.timing_origem || "estimado" });
-    for (const f of c.falas) legendas.push(...legendasDaFala(f, t));
+    for (const f of c.falas) legendas.push(...legendasDaFala(f, t).map(([a, b, txt]) => [a, Math.min(b, t + c.durCena), txt]).filter(([a, b]) => b > a));
     tempos.push({ cena: c.id, inicio: t, fim: t + c.durCena, clipe: seg, audio: auds[auds.length - 1], c });
     t += c.durCena;
   }
@@ -503,7 +540,7 @@ export async function montarHistoria(pedido, plano, clipes, pasta, extras = {}) 
   log(`historia ${pedido.id.slice(0, 8)}…: ${status} (${t.toFixed(1)} s)`);
   return {
     status,
-    resultado: { ...conf.resultado, legendas: { "pt-BR": legendaUrl }, timeline_falas: timelineFinal, legenda_gravada: e.legenda_gravada !== false, abertura_s: aberturaS, video_url, short_url: shortUrl, short_duracao_seg: confShort?.resultado?.duracao_seg, cortes, cenas: plano.length, ...extras },
+    resultado: { ...conf.resultado, legendas: { "pt-BR": legendaUrl }, timeline_falas: timelineFinal, ...(avisos.length ? { avisos } : {}), legenda_gravada: e.legenda_gravada !== false && legendas.length > 0 && !regras.some(r => /^legenda_texto_/.test(r.regra) && !r.ok), abertura_s: aberturaS, video_url, short_url: shortUrl, short_duracao_seg: confShort?.resultado?.duracao_seg, cortes, cenas: plano.length, ...extras },
     conferencia: { regras },
     erro: falhas.length ? falhas.map((r) => `${r.regra}: ${r.detalhe}`).join("; ").slice(0, 1000) : null,
   };

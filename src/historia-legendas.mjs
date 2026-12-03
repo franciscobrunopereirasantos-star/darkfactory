@@ -3,7 +3,7 @@ export const srtTempo = s => { const ms=Math.max(0,Math.round(s*1000));return `$
 export function srtDaTimeline(falas){return falas.filter(f=>f.texto?.trim()&&f.fim_s>f.inicio_s).map((f,i)=>`${i+1}\n${srtTempo(f.inicio_s)} --> ${srtTempo(f.fim_s)}\n${f.texto.trim()}\n`).join('\n');}
 export async function medirFalasNativas(c){
  if(!c.falas.length)return;
- const stderr=await ffmpegAnalise(['-i',c.arquivoClipe,'-vn','-af','silencedetect=noise=-35dB:d=0.15','-f','null','-']);
+ const stderr=await ffmpegAnalise(['-i',c.arquivoAudioCena||c.arquivoClipe,'-vn','-af','silencedetect=noise=-35dB:d=0.15','-f','null','-']);
  const eventos=[...stderr.matchAll(/silence_(start|end):\s*([\d.]+)/g)].map(m=>({tipo:m[1],s:Number(m[2])}));
  const segmentos=[];let inicio=0;
  for(const e of eventos){if(e.tipo==='start'){if(e.s>inicio+0.05)segmentos.push({inicio,fim:Math.min(e.s,c.durCena)});}else inicio=e.s;}

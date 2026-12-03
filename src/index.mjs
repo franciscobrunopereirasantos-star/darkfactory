@@ -34,7 +34,7 @@ async function emParalelo(itens, n, fn) {
 // (API de geração / df_criar_video). Sem clipe pronto, a história precisa do lote (GPU).
 async function produzirHistoriaPronta(pedido) {
   const cenas = pedido.entrada?.cenas || [];
-  const semClipe = cenas.filter((c) => c.tipo !== "cartela" && !c.clipe_url).map((c) => c.id);
+  const semClipe = cenas.filter((c) => c.tipo === "clipe" && !c.clipe_url).map((c) => c.id);
   if (semClipe.length) throw new Error(`historia_ilustrada sem clipe pronto nas cenas ${semClipe.join(", ")}: use um lote ou df_criar_video`);
   const pasta = fs.mkdtempSync(path.join(os.tmpdir(), `hist-${pedido.id.slice(0, 8)}-`));
   try {
