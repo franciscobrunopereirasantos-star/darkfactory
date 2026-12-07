@@ -245,6 +245,113 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 # ---------------------------------------------------------------- montagem (boca pelo volume, tremida, salto, zoom lento)
+# ---------------------------------------------------------------- boca: alinhar o par e trocar só a boca
+# A versão "fechada" vem de uma edição que redesenha a cena inteira, às vezes deslocada alguns pixels.
+# Alternar as duas imagens inteiras faz o cenário pular a cada sílaba. Aqui a fechada é alinhada sobre a
+# aberta e só a região da boca é copiada, com borda suave. O resto do quadro fica sempre igual.
+def _cinza(arr):
+    return arr.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def _desloc(a, b):
+    """Translação inteira (dy, dx) que põe b em cima de a (correlação de fase)."""
+    A = np.fft.fft2(a - a.mean())
+    B = np.fft.fft2(b - b.mean())
+    R = A * np.conj(B)
+    R /= np.abs(R) + 1e-6
+    c = np.fft.ifft2(R).real
+    dy, dx = np.unravel_index(int(np.argmax(c)), c.shape)
+    h, w = a.shape
+    dy = dy - h if dy > h // 2 else dy
+    dx = dx - w if dx > w // 2 else dx
+    return int(dy), int(dx)
+
+
+def _maior_mancha(mask, bloco=6):
+    """Maior mancha compacta de blocos densos: (x0, y0, x1, y1, pixels) ou None."""
+    h, w = mask.shape
+    gh, gw = h // bloco, w // bloco
+    dens = mask[:gh * bloco, :gw * bloco].reshape(gh, bloco, gw, bloco).mean(axis=(1, 3))
+    liga = dens > 0.3
+    visto = np.zeros_like(liga)
+    melhor = None
+    for y0 in range(gh):
+        for x0 in range(gw):
+            if not liga[y0, x0] or visto[y0, x0]:
+                continue
+            pilha, cel = [(y0, x0)], []
+            visto[y0, x0] = True
+            while pilha:
+                y, x = pilha.pop()
+                cel.append((y, x))
+                for yy in (y - 1, y, y + 1):
+                    for xx in (x - 1, x, x + 1):
+                        if 0 <= yy < gh and 0 <= xx < gw and liga[yy, xx] and not visto[yy, xx]:
+                            visto[yy, xx] = True
+                            pilha.append((yy, xx))
+            ys = [c[0] for c in cel]
+            xs = [c[1] for c in cel]
+            px = float(sum(dens[c] for c in cel)) * bloco * bloco
+            bw, bh = (max(xs) - min(xs) + 1) * bloco, (max(ys) - min(ys) + 1) * bloco
+            if bw > w * 0.4 or bh > h * 0.25 or px / (bw * bh) < 0.25:
+                continue  # contorno redesenhado ou cenário: não é boca
+            if not melhor or px > melhor[4]:
+                melhor = (min(xs) * bloco, min(ys) * bloco, (max(xs) + 1) * bloco, (max(ys) + 1) * bloco, px)
+    return melhor
+
+
+def preparar_boca(aberta_path, fechada_path, saida_path):
+    """Grava em saida_path a aberta com só a boca da fechada. Devolve (caminho|None, motivo)."""
+    from PIL import ImageDraw, ImageFilter
+    a_im = Image.open(aberta_path).convert("RGB")
+    f_im = Image.open(fechada_path).convert("RGB").resize(a_im.size, Image.LANCZOS)
+    a, f = np.asarray(a_im), np.asarray(f_im)
+    ga, gf = _cinza(a), _cinza(f)
+    dy, dx = _desloc(ga, gf)
+    if abs(dy) > 80 or abs(dx) > 80:
+        dy = dx = 0
+    f = np.roll(f, (dy, dx), axis=(0, 1))
+    gf = np.roll(gf, (dy, dx), axis=(0, 1))
+    # boca aberta = miolo escuro (preto/língua) na aberta que vira pele clara na fechada
+    mancha = _maior_mancha((ga < 120) & (gf - ga > 60))
+    area = a.shape[0] * a.shape[1]
+    if not mancha or mancha[4] < area * 0.0004:
+        return None, "boca não mexe: a imagem aberta saiu com a boca fechada"
+    x0, y0, x1, y1, _ = mancha
+    mw, mh = x1 - x0, y1 - y0
+    m = int(max(24, 0.45 * max(mw, mh)))
+    X0, Y0 = max(0, x0 - m), max(0, y0 - m)
+    X1, Y1 = min(a.shape[1], x1 + m), min(a.shape[0], y1 + m)
+    # ajuste fino do alinhamento só em volta da boca
+    p = 24
+    ry0, ry1, rx0, rx1 = max(0, Y0 - p), min(a.shape[0], Y1 + p), max(0, X0 - p), min(a.shape[1], X1 + p)
+    ly, lx = _desloc(ga[ry0:ry1, rx0:rx1], gf[ry0:ry1, rx0:rx1])
+    if abs(ly) <= 12 and abs(lx) <= 12:
+        f = np.roll(f, (ly, lx), axis=(0, 1))
+    masc = Image.new("L", a_im.size, 0)
+    ImageDraw.Draw(masc).ellipse((X0 + m // 3, Y0 + m // 3, X1 - m // 3, Y1 - m // 3), fill=255)
+    masc = masc.filter(ImageFilter.GaussianBlur(max(4, m // 3)))
+    Image.composite(Image.fromarray(f), a_im, masc).save(saida_path)
+    return saida_path, f"ok (desloc {dy},{dx}; boca {mw}x{mh}px)"
+
+
+def boca_por_quadro(rms, fala, adianta=2):
+    """Aberta/fechada por quadro: adiantada 2 quadros, fecha nas quedas entre sílabas, mínimo 2 quadros por estado."""
+    n = len(rms)
+    s = np.concatenate([rms[adianta:], np.zeros(adianta)])
+    pico = np.array([s[max(0, i - 3):i + 4].max() for i in range(n)])
+    abre = (s > fala) & (s >= 0.55 * pico)
+    i = 0
+    while i < n:
+        j = i
+        while j < n and abre[j] == abre[i]:
+            j += 1
+        if j - i < 2 and i > 0:
+            abre[i:j] = abre[i - 1]
+        i = j
+    return abre
+
+
 def job_montagem(job, tmp):
     e = job["entrada"]
     video = os.path.join(tmp, "original.mp4")
@@ -255,13 +362,18 @@ def job_montagem(job, tmp):
         raise RuntimeError("storyboard sem cenas")
     TOT = min(max(c["fim"] for c in cenas), dur_video)
     imgs = {}
+    avisos = []
     for d in e["desenhos"]:
         a = os.path.join(tmp, f"d_{d['id']}_a.png")
         baixar(d["aberta_url"], a)
         f = None
         if d.get("fechada_url"):
-            f = os.path.join(tmp, f"d_{d['id']}_f.png")
-            baixar(d["fechada_url"], f)
+            bruta = os.path.join(tmp, f"d_{d['id']}_f_bruta.png")
+            baixar(d["fechada_url"], bruta)
+            f, motivo = preparar_boca(a, bruta, os.path.join(tmp, f"d_{d['id']}_f.png"))
+            log(f"desenho {d['id']}: {motivo}")
+            if not f:
+                avisos.append({"desenho_id": d["id"], "aviso": "boca_nao_mexe", "detalhe": motivo})
         imgs[d["id"]] = (a, f)
     faltando = {c["desenho_id"] for c in cenas} - set(imgs)
     if faltando:
@@ -278,6 +390,7 @@ def job_montagem(job, tmp):
     voz = rms[rms > 0.003]
     fala = np.percentile(voz, 35) if len(voz) else 0.02
     grito = np.percentile(voz, 80) if len(voz) else 0.05
+    abre = boca_por_quadro(rms, fala)
 
     cache = {}
     def img(p):
@@ -304,7 +417,7 @@ def job_montagem(job, tmp):
         aberta, fechada = imgs[c["desenho_id"]]
         usa = aberta
         if c.get("boca_mexe") and fechada:
-            usa = aberta if rms[f - f % 2] > fala else fechada  # troca no máximo a cada 2 quadros
+            usa = aberta if abre[f] else fechada
         base = img(usa)
         dt = t - c["ini"]
         z = 1 + 0.03 * dt / max(c["fim"] - c["ini"], 0.1)
@@ -341,7 +454,7 @@ def job_montagem(job, tmp):
         raise RuntimeError("tela preta de mais de 1 s no vídeo final")
     up = api("upload-url", {"job_id": job["id"]})
     enviar(up["upload_url"], saida)
-    return {"resultado_path": up["resultado_path"], "duracao_s": round(d, 2), "largura": W, "altura": H, "fps": FPS}
+    return {"resultado_path": up["resultado_path"], "duracao_s": round(d, 2), "largura": W, "altura": H, "fps": FPS, "avisos": avisos}
 
 
 # ---------------------------------------------------------------- laço principal
