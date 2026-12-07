@@ -1,0 +1,372 @@
+# Worker de CPU do "Vídeo animado" (DarkFactory).
+# Pega jobs transcricao_palavras e montagem_video_animado em /api/public/fabrica/video-animado/worker/*,
+# processa e conclui. Contrato: src/fabrica/video-animado/README.md no app.
+#
+# Uso: python video_animado/worker.py            (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
+#      VA_SIMULADO=<pasta> python ...             (teste local: lê jobs de <pasta>/jobs/*.json, grava saídas em <pasta>/saida)
+import json, math, os, re, subprocess, sys, tempfile, time, traceback, urllib.request, wave
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+BASE = os.environ.get("FABRICA_URL", "").rstrip("/")
+TOKEN = os.environ.get("FABRICA_WORKER_TOKEN", "")
+MAX_MIN = float(os.environ.get("MAX_MINUTOS", "40"))
+SIM = os.environ.get("VA_SIMULADO")
+RAIZ = Path(__file__).resolve().parent.parent
+FONTES = RAIZ / "fonts"
+W, H, FPS = 1080, 1920, 30
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- API
+def api(acao, corpo):
+    if SIM:
+        return api_simulada(acao, corpo)
+    if not BASE or not TOKEN:
+        raise RuntimeError("FABRICA_URL e FABRICA_WORKER_TOKEN precisam estar configurados")
+    dados = json.dumps(corpo).encode()
+    for tentativa in range(4):
+        try:
+            req = urllib.request.Request(f"{BASE}/api/public/fabrica/video-animado/worker/{acao}", data=dados, method="POST",
+                                         headers={"content-type": "application/json", "authorization": f"Bearer {TOKEN}"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode(errors="replace")[:300]
+            if e.code < 500 or tentativa == 3:
+                raise RuntimeError(f"API {acao} {e.code}: {txt}")
+        except Exception:
+            if tentativa == 3:
+                raise
+        time.sleep(3 * (tentativa + 1))
+
+
+def api_simulada(acao, corpo):
+    pasta = Path(SIM)
+    (pasta / "saida").mkdir(exist_ok=True)
+    if acao == "pegar":
+        for f in sorted((pasta / "jobs").glob("*.json")):
+            job = json.loads(f.read_text(encoding="utf-8"))
+            feito = pasta / "saida" / (job["id"] + ".concluido.json")
+            if not feito.exists():
+                return {"job": job}
+        return {"job": None}
+    if acao == "upload-url":
+        return {"upload_url": "file://" + str(pasta / "saida" / (corpo["job_id"] + ".mp4")),
+                "resultado_path": f"video-animado/{corpo['job_id']}/resultado.mp4"}
+    if acao == "concluir":
+        (pasta / "saida" / (corpo["job_id"] + ".concluido.json")).write_text(json.dumps(corpo, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"ok": True}
+
+
+def baixar(url, destino):
+    if url.startswith("file://") or os.path.exists(url):
+        import shutil
+        shutil.copy(url.replace("file://", ""), destino)
+        return
+    for tentativa in range(4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "DarkFactory-worker"}), timeout=120) as r, open(destino, "wb") as f:
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    f.write(b)
+            if os.path.getsize(destino) > 1000:
+                return
+        except Exception as e:
+            if tentativa == 3:
+                raise RuntimeError(f"download falhou: {e}")
+        time.sleep(3 * (tentativa + 1))
+    raise RuntimeError("download veio vazio")
+
+
+def enviar(upload_url, arquivo):
+    if upload_url.startswith("file://"):
+        import shutil
+        shutil.copy(arquivo, upload_url[7:])
+        return
+    dados = open(arquivo, "rb").read()
+    for tentativa in range(3):
+        try:
+            req = urllib.request.Request(upload_url, data=dados, method="PUT", headers={"content-type": "video/mp4", "x-upsert": "true"})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                if r.status < 300:
+                    return
+        except Exception as e:
+            if tentativa == 2:
+                raise RuntimeError(f"upload falhou: {e}")
+        time.sleep(5)
+
+
+def sh(*cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        raise RuntimeError(f"{cmd[0]} falhou: {r.stderr[-800:]}")
+    return r.stdout
+
+
+def duracao(arq):
+    return float(sh("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", arq).strip())
+
+
+# ---------------------------------------------------------------- transcrição (parakeet local, CPU)
+_modelo = None
+
+
+def transcrever(wav16):
+    global _modelo
+    import onnx_asr
+    if _modelo is None:
+        _modelo = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", quantization="int8").with_timestamps()
+    w = wave.open(wav16)
+    sr = w.getframerate()
+    a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    cortes = [0]
+    i = 0
+    while len(a) - i > 30 * sr:  # pedaços de 20–30 s cortados no ponto mais silencioso
+        lo, hi = i + 20 * sr, i + 30 * sr
+        f = int(0.1 * sr)
+        e = [np.abs(a[j:j + f]).mean() for j in range(lo, hi, f)]
+        c = lo + int(np.argmin(e)) * f + f // 2
+        cortes.append(c)
+        i = c
+    cortes.append(len(a))
+    out = []
+    for s, e in zip(cortes, cortes[1:]):
+        r = _modelo.recognize(a[s:e])
+        off = s / sr
+        cur, st = "", 0.0
+        for t, ts in zip(r.tokens, r.timestamps):
+            if t.startswith(" ") and cur:
+                out.append({"p": cur, "t": round(st, 2)})
+                cur = ""
+            if not cur:
+                st = ts + off
+            cur += t.strip()
+        if cur:
+            out.append({"p": cur, "t": round(st, 2)})
+    return out
+
+
+def job_transcricao(job, tmp):
+    e = job["entrada"]
+    video = os.path.join(tmp, "original.mp4")
+    baixar(e["video_url"], video)
+    wav = os.path.join(tmp, "a16.wav")
+    sh("ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", wav)
+    palavras = transcrever(wav)
+    if not palavras:
+        raise RuntimeError("nenhuma fala reconhecida no vídeo")
+    return {"transcricao": palavras, "duracao_s": round(duracao(video), 2)}
+
+
+# ---------------------------------------------------------------- legenda ASS
+def ts(s):
+    return f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:05.2f}"
+
+
+def legenda_ass(palavras, cenas, fim, estilo, marca, arq):
+    palito = estilo.get("fonte") == "manuscrita" or estilo.get("caixa") == "minusculas"
+    def destaque_da(t):
+        for c in cenas:
+            if c["ini"] <= t < c["fim"]:
+                return (c.get("palavra_destaque") or "").lower().split()
+        return []
+    bl, cur = [], []
+    for x in palavras:
+        p, t = x["p"], x["t"]
+        if t >= fim - 0.05:
+            break
+        if cur and (t - cur[-1][1] > 0.6 or len(cur) >= 4):
+            bl.append(cur)
+            cur = []
+        cur.append((p, t))
+        if p[-1] in ".?!,":
+            bl.append(cur)
+            cur = []
+    if cur:
+        bl.append(cur)
+    m = []
+    for b in bl:  # junta palavra curta solta no bloco anterior
+        if m and len(b) == 1 and len(b[0][0]) <= 3:
+            m[-1] += b
+        else:
+            m.append(b)
+    Y, Wt = r"{\c&H00E5FF&}", r"{\c&HFFFFFF&}"
+    linhas = []
+    for j, b in enumerate(m):
+        a = b[0][1]
+        e = m[j + 1][0][1] if j + 1 < len(m) else fim
+        e = min(e, b[-1][1] + 1.2)
+        k = destaque_da(a)
+        out = []
+        for p, _ in b:
+            base = re.sub(r"[^\wÀ-ú]", "", p).lower()
+            hit = base and any(base == re.sub(r"[^\wÀ-ú]", "", q) or (len(base) > 4 and base in q) or (len(q) > 4 and q in base) for q in k)
+            txt = p.lower() if palito else p.upper()
+            out.append(Y + txt + Wt if hit and not palito else txt)
+        linhas.append(f"Dialogue: 0,{ts(a)},{ts(e)},Leg,,0,0,0,,{' '.join(out)}")
+    if palito:
+        leg = "Style: Leg,Comic Neue,70,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,5,0,8,90,90,220,1"
+    else:
+        leg = "Style: Leg,Inter,80,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,7,3,8,90,90,230,1"
+    marca_estilo = ""
+    texto = (marca or {}).get("texto") or ""
+    if texto.strip():
+        alin = {"sup_esq": 7, "sup_dir": 9, "inf_esq": 1, "inf_dir": 3}.get(marca.get("posicao"), 3)
+        tam = {"pequeno": 40, "medio": 54, "grande": 72}.get(marca.get("tamanho"), 54)
+        op = max(20, min(100, int(marca.get("opacidade") or 70)))
+        alfa = f"{round(255 * (1 - op / 100)):02X}"
+        mv = 140 if alin in (1, 3) else 90  # longe da legenda (topo) e da borda de baixo
+        marca_estilo = f"Style: Marca,Inter,{tam},&H{alfa}FFFFFF,&H{alfa}FFFFFF,&H{alfa}000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,1,{alin},60,60,{mv},1"
+        texto_ass = texto.replace("{", "(").replace("}", ")").replace("\\", "/")
+        linhas.append(f"Dialogue: 1,{ts(0)},{ts(fim)},Marca,,0,0,0,,{texto_ass}")
+    cab = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {W}
+PlayResY: {H}
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+{leg}
+{marca_estilo}
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    Path(arq).write_text(cab + "\n".join(linhas) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------- montagem (boca pelo volume, tremida, salto, zoom lento)
+def job_montagem(job, tmp):
+    e = job["entrada"]
+    video = os.path.join(tmp, "original.mp4")
+    baixar(e["video_url"], video)
+    dur_video = duracao(video)
+    cenas = sorted(e["cenas"], key=lambda c: c["ini"])
+    if not cenas:
+        raise RuntimeError("storyboard sem cenas")
+    TOT = min(max(c["fim"] for c in cenas), dur_video)
+    imgs = {}
+    for d in e["desenhos"]:
+        a = os.path.join(tmp, f"d_{d['id']}_a.png")
+        baixar(d["aberta_url"], a)
+        f = None
+        if d.get("fechada_url"):
+            f = os.path.join(tmp, f"d_{d['id']}_f.png")
+            baixar(d["fechada_url"], f)
+        imgs[d["id"]] = (a, f)
+    faltando = {c["desenho_id"] for c in cenas} - set(imgs)
+    if faltando:
+        raise RuntimeError(f"desenhos ausentes: {sorted(faltando)}")
+
+    wav = os.path.join(tmp, "a44.wav")
+    sh("ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "44100", wav)
+    w = wave.open(wav)
+    sr = w.getframerate()
+    a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    N = int(round(TOT * FPS))
+    hop = sr // FPS
+    rms = np.array([np.sqrt(np.mean(a[i * hop:(i + 1) * hop] ** 2)) if (i + 1) * hop <= len(a) else 0 for i in range(N)])
+    voz = rms[rms > 0.003]
+    fala = np.percentile(voz, 35) if len(voz) else 0.02
+    grito = np.percentile(voz, 80) if len(voz) else 0.05
+
+    cache = {}
+    def img(p):
+        if p not in cache:
+            im = Image.open(p).convert("RGB")
+            s = max(W * 1.12 / im.width, H * 1.12 / im.height)
+            cache[p] = im.resize((int(im.width * s), int(im.height * s)), Image.LANCZOS)
+            if len(cache) > 12:
+                cache.pop(next(iter(cache)))
+        return cache[p]
+
+    def cena(t):
+        for c in cenas:
+            if c["ini"] <= t < c["fim"]:
+                return c
+        return cenas[-1] if t >= cenas[-1]["ini"] else cenas[0]
+
+    mudo = os.path.join(tmp, "mudo.mp4")
+    ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+                           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", mudo], stdin=subprocess.PIPE)
+    for f in range(N):
+        t = f / FPS
+        c = cena(t)
+        aberta, fechada = imgs[c["desenho_id"]]
+        usa = aberta
+        if c.get("boca_mexe") and fechada:
+            usa = aberta if rms[f - f % 2] > fala else fechada  # troca no máximo a cada 2 quadros
+        base = img(usa)
+        dt = t - c["ini"]
+        z = 1 + 0.03 * dt / max(c["fim"] - c["ini"], 0.1)
+        if dt < 0.18:
+            z += 0.06 * (1 - dt / 0.18)
+        dx = dy = 0
+        if c.get("tremer") and rms[f] > grito:
+            r1 = math.sin(f * 12.9898) * 43758.5453
+            r2 = math.sin(f * 78.233) * 12345.678
+            dx = int((r1 - math.floor(r1) - 0.5) * 24)
+            dy = int((r2 - math.floor(r2) - 0.5) * 24)
+        cw, ch = W * 1.12 / z, H * 1.12 / z
+        cx, cy = base.width / 2 + dx, base.height / 2 + dy
+        fr = base.crop((int(cx - cw / 2), int(cy - ch / 2), int(cx + cw / 2), int(cy + ch / 2))).resize((W, H), Image.BILINEAR)
+        ff.stdin.write(fr.tobytes())
+    ff.stdin.close()
+    if ff.wait():
+        raise RuntimeError("ffmpeg falhou ao gravar os quadros")
+
+    ass = os.path.join(tmp, "leg.ass")
+    legenda_ass(e.get("transcricao") or [], cenas, TOT, e.get("estilo_legenda") or {}, e.get("marca_dagua") or {}, ass)
+    saida = os.path.join(tmp, "resultado.mp4")
+    fontsdir = str(FONTES).replace("\\", "/").replace(":", "\\:")
+    ass_f = ass.replace("\\", "/").replace(":", "\\:")
+    filtro = f"[1:a]atrim=0:{TOT},asetpts=N/SR/TB,afade=t=out:st={max(TOT - 0.3, 0)}:d=0.3,apad=whole_dur={TOT}[a];[0:v]ass='{ass_f}':fontsdir='{fontsdir}'[v]"
+    sh("ffmpeg", "-y", "-loglevel", "error", "-i", mudo, "-i", video, "-filter_complex", filtro, "-map", "[v]", "-map", "[a]",
+       "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "160k", "-t", str(TOT), "-movflags", "+faststart", saida)
+    # conferência mínima: duração e tela preta
+    d = duracao(saida)
+    if abs(d - TOT) > 1.0:
+        raise RuntimeError(f"duração final {d:.1f}s diferente do esperado {TOT:.1f}s")
+    preto = subprocess.run(["ffmpeg", "-i", saida, "-vf", "blackdetect=d=1.0", "-an", "-f", "null", "-"], capture_output=True, text=True, errors="replace").stderr
+    if "black_start" in preto:
+        raise RuntimeError("tela preta de mais de 1 s no vídeo final")
+    up = api("upload-url", {"job_id": job["id"]})
+    enviar(up["upload_url"], saida)
+    return {"resultado_path": up["resultado_path"], "duracao_s": round(d, 2), "largura": W, "altura": H, "fps": FPS}
+
+
+# ---------------------------------------------------------------- laço principal
+def main():
+    inicio = time.time()
+    feitos = 0
+    while time.time() - inicio < MAX_MIN * 60:
+        r = api("pegar", {"tipos": ["transcricao_palavras", "montagem_video_animado"]})
+        job = r.get("job")
+        if not job:
+            log("fila vazia")
+            break
+        log("job", job["id"], job["tipo"])
+        t0 = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                res = job_transcricao(job, tmp) if job["tipo"] == "transcricao_palavras" else job_montagem(job, tmp)
+                api("concluir", {"job_id": job["id"], "status": "pronto", "resultado": res, "custo_usd": 0})
+                log("pronto em", round(time.time() - t0), "s")
+            except Exception as e:
+                traceback.print_exc()
+                api("concluir", {"job_id": job["id"], "status": "falhou", "erro": str(e)[:3900], "custo_usd": 0})
+        feitos += 1
+    log("fim:", feitos, "job(s)")
+
+
+if __name__ == "__main__":
+    main()

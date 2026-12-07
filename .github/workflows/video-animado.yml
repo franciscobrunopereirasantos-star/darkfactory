@@ -1,0 +1,43 @@
+name: Vídeo animado
+
+on:
+  repository_dispatch:
+    types: [video-animado]   # a fábrica acorda o worker quando entra transcrição ou montagem
+  workflow_dispatch: {}      # botão "Run workflow"
+  schedule:
+    - cron: "41 * * * *"     # rede de segurança: confere a fila 1x por hora
+
+concurrency:
+  group: video-animado-worker
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: video_animado/requirements.txt
+      - name: Instalar FFmpeg e fonte manuscrita
+        timeout-minutes: 6
+        run: |
+          timeout 240 sudo apt-get update -qq || true
+          timeout 240 sudo apt-get install -y -qq ffmpeg fonts-comic-neue > /dev/null || timeout 120 sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-comic-neue > /dev/null
+          ffmpeg -version | head -1
+      - name: Instalar dependências
+        run: pip install -q -r video_animado/requirements.txt
+      - name: Modelo de transcrição (cache)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: parakeet-tdt-0.6b-v3-int8
+      - name: Rodar a fila
+        env:
+          FABRICA_URL: ${{ secrets.FABRICA_URL }}
+          FABRICA_WORKER_TOKEN: ${{ secrets.FABRICA_WORKER_TOKEN }}
+          MAX_MINUTOS: "45"
+        run: python video_animado/worker.py

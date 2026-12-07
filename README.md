@@ -24,3 +24,10 @@ GitHub Actions (`.github/workflows/fabrica.yml`): 1x por hora como rede de segur
 `short_narrado` (9:16) e `video_narrado` (16:9). Próximos: narrador, história ilustrada.
 
 Fonte Inter (SIL Open Font License, ver `fonts/LICENSE-Inter.txt`).
+
+## Vídeo animado (`video_animado/`, workflow `video-animado.yml`)
+Worker Python separado para o módulo **Vídeo animado** da fábrica (`/api/public/fabrica/video-animado/worker/*`).
+- `transcricao_palavras`: baixa o vídeo, transcreve palavra a palavra com o parakeet (onnx-asr, CPU, modelo em cache do Actions) e devolve `[{p, t}]`.
+- `montagem_video_animado`: troca boca aberta/fechada pelo volume, tremida nos gritos, salto e zoom lento por cena, legenda ASS (palito: manuscrita minúscula; demais: Inter maiúscula com destaque amarelo), marca d'água e áudio original. Confere duração e tela preta antes de enviar.
+- Acorda por `repository_dispatch` (`video-animado`), botão *Run workflow* ou 1x por hora.
+- Teste local sem API: `VA_SIMULADO=<pasta com jobs/*.json> python video_animado/worker.py`.
