@@ -267,8 +267,9 @@ def _desloc(a, b):
     return int(dy), int(dx)
 
 
-def _maior_mancha(mask, bloco=6):
-    """Maior mancha compacta de blocos densos: (x0, y0, x1, y1, pixels) ou None."""
+def _maior_mancha(mask, bloco=6, prefere=None):
+    """Maior mancha compacta de blocos densos: (x0, y0, x1, y1, pixels) ou None.
+    Com `prefere`, uma mancha que contém esses pixels ganha de qualquer outra que não contém."""
     h, w = mask.shape
     gh, gw = h // bloco, w // bloco
     dens = mask[:gh * bloco, :gw * bloco].reshape(gh, bloco, gw, bloco).mean(axis=(1, 3))
@@ -295,44 +296,75 @@ def _maior_mancha(mask, bloco=6):
             bw, bh = (max(xs) - min(xs) + 1) * bloco, (max(ys) - min(ys) + 1) * bloco
             if bw > w * 0.4 or bh > h * 0.25 or px / (bw * bh) < 0.25:
                 continue  # contorno redesenhado ou cenário: não é boca
-            if not melhor or px > melhor[4]:
-                melhor = (min(xs) * bloco, min(ys) * bloco, (max(xs) + 1) * bloco, (max(ys) + 1) * bloco, px)
-    return melhor
+            caixa = (min(xs) * bloco, min(ys) * bloco, (max(xs) + 1) * bloco, (max(ys) + 1) * bloco)
+            tem = 0
+            if prefere is not None:
+                tem = int(prefere[caixa[1]:caixa[3], caixa[0]:caixa[2]].sum() >= 15)
+            if not melhor or (tem, px) > (melhor[5], melhor[4]):
+                melhor = caixa + (px, tem)
+    return melhor[:5] if melhor else None
 
 
-def preparar_boca(aberta_path, fechada_path, saida_path):
-    """Grava em saida_path a aberta com só a boca da fechada. Devolve (caminho|None, motivo)."""
+def _vermelho(arr):
+    r, g, b = (arr[..., i].astype(np.int16) for i in range(3))
+    return (r > 170) & (r - g > 90) & (r - b > 60) & (g < 140)
+
+
+def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None):
+    """Grava em saida_path a aberta com só a boca da fechada. Devolve (caminho|None, motivo).
+
+    Recusa (e o desenho fica parado, com aviso) quando não acha a boca ou quando a fechada foi
+    redesenhada em volta da boca: copiar daria fantasma (óculos duplos, mão borrada, rosto sem boca)."""
     from PIL import ImageDraw, ImageFilter
     a_im = Image.open(aberta_path).convert("RGB")
     f_im = Image.open(fechada_path).convert("RGB").resize(a_im.size, Image.LANCZOS)
     a, f = np.asarray(a_im), np.asarray(f_im)
     ga, gf = _cinza(a), _cinza(f)
+    H, W = ga.shape
+    area = H * W
     dy, dx = _desloc(ga, gf)
     if abs(dy) > 80 or abs(dx) > 80:
         dy = dx = 0
     f = np.roll(f, (dy, dx), axis=(0, 1))
     gf = np.roll(gf, (dy, dx), axis=(0, 1))
-    # boca aberta = miolo escuro (preto/língua) na aberta que vira pele clara na fechada
-    mancha = _maior_mancha((ga < 120) & (gf - ga > 60))
-    area = a.shape[0] * a.shape[1]
+    # boca aberta = miolo escuro ou língua na aberta que vira pele clara na fechada;
+    # se houver língua, a mancha com língua ganha (sobrancelha e mão não têm língua)
+    lingua = _vermelho(a) & ~_vermelho(f)
+    mancha = _maior_mancha(((ga < 120) | lingua) & (gf - ga > 50), prefere=lingua)
     if not mancha or mancha[4] < area * 0.0004:
         return None, "boca não mexe: a imagem aberta saiu com a boca fechada"
-    x0, y0, x1, y1, _ = mancha
+    mancha = mancha[:4]
+    x0, y0, x1, y1 = mancha
     mw, mh = x1 - x0, y1 - y0
-    m = int(max(24, 0.45 * max(mw, mh)))
+    m = int(max(16, 0.3 * max(mw, mh)))
     X0, Y0 = max(0, x0 - m), max(0, y0 - m)
-    X1, Y1 = min(a.shape[1], x1 + m), min(a.shape[0], y1 + m)
+    X1, Y1 = min(W, x1 + m), min(H, y1 + m)
     # ajuste fino do alinhamento só em volta da boca
     p = 24
-    ry0, ry1, rx0, rx1 = max(0, Y0 - p), min(a.shape[0], Y1 + p), max(0, X0 - p), min(a.shape[1], X1 + p)
+    ry0, ry1, rx0, rx1 = max(0, Y0 - p), min(H, Y1 + p), max(0, X0 - p), min(W, X1 + p)
     ly, lx = _desloc(ga[ry0:ry1, rx0:rx1], gf[ry0:ry1, rx0:rx1])
     if abs(ly) <= 12 and abs(lx) <= 12:
         f = np.roll(f, (ly, lx), axis=(0, 1))
+        gf = np.roll(gf, (ly, lx), axis=(0, 1))
     masc = Image.new("L", a_im.size, 0)
     ImageDraw.Draw(masc).ellipse((X0 + m // 3, Y0 + m // 3, X1 - m // 3, Y1 - m // 3), fill=255)
     masc = masc.filter(ImageFilter.GaussianBlur(max(4, m // 3)))
+    mk = np.asarray(masc, np.float32) / 255
+    # conferências: a fechada tem traço de boca no lugar, e a borda da troca bate com a aberta
+    linha = float((gf[y0:y1, x0:x1] < 110).mean(axis=1).max())  # um traço horizontal enche uma linha
+    borda = (mk > 0.05) & (mk < 0.95)
+    erro_borda = float(np.abs(ga - gf)[borda].mean()) if borda.any() else 0.0
+    if medidas is not None:
+        medidas.update(linha=linha, erro_borda=erro_borda, caixa=(x0, y0, x1, y1))
+    if linha < 0.15:
+        return None, "boca não mexe: a imagem fechada saiu sem boca"
+    if erro_borda > BOCA_ERRO_BORDA:
+        return None, f"boca não mexe: a fechada foi redesenhada em volta da boca (erro {erro_borda:.0f})"
     Image.composite(Image.fromarray(f), a_im, masc).save(saida_path)
-    return saida_path, f"ok (desloc {dy},{dx}; boca {mw}x{mh}px)"
+    return saida_path, f"ok (desloc {dy},{dx}; boca {mw}x{mh}px; borda {erro_borda:.0f})"
+
+
+BOCA_ERRO_BORDA = 20
 
 
 def boca_por_quadro(rms, fala, adianta=2):
