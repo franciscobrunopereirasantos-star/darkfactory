@@ -4,6 +4,7 @@
 #
 # Uso: python video_animado/worker.py            (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
 #      cenas[].falas opcional: trechos [[ini, fim]] em que o personagem do desenho fala; fora deles a boca fecha.
+#      desenhos[].boca_caixa opcional: [ymin, xmin, ymax, xmax] 0-1000 (do Gemini) onde fica a boca; a troca procura só ali.
 #      VA_SIMULADO=<pasta> python ...             (teste local: lê jobs de <pasta>/jobs/*.json, grava saídas em <pasta>/saida)
 import json, math, os, re, subprocess, sys, tempfile, time, traceback, urllib.request, wave
 from pathlib import Path
@@ -311,7 +312,7 @@ def _vermelho(arr):
     return (r > 170) & (r - g > 90) & (r - b > 60) & (g < 140)
 
 
-def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None):
+def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None, caixa=None):
     """Grava em saida_path a aberta com só a boca da fechada. Devolve (caminho|None, motivo).
 
     Recusa (e o desenho fica parado, com aviso) quando não acha a boca ou quando a fechada foi
@@ -331,11 +332,34 @@ def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None):
     # boca aberta = miolo escuro ou língua na aberta que vira pele clara na fechada;
     # se houver língua, a mancha com língua ganha (sobrancelha e mão não têm língua)
     lingua = _vermelho(a) & ~_vermelho(f)
-    mancha = _maior_mancha(((ga < 120) | lingua) & (gf - ga > 50), prefere=lingua)
-    if not mancha or mancha[4] < area * 0.0004:
+    escura = ((ga < 120) | lingua) & (gf - ga > 50)
+    # sorriso aberto mostra dente branco onde a fechada tem pele ou barba (mais escuras)
+    dentes = (a.min(axis=2) > 190) & (a.max(axis=2).astype(np.int16) - a.min(axis=2) < 40) & (ga - gf > 50)
+    # 1ª tentativa (a de sempre): miolo escuro ou língua no quadro inteiro
+    mancha = _maior_mancha(escura, prefere=lingua)
+    if mancha and mancha[4] < area * 0.0004:
+        mancha = None
+    if caixa:
+        # O Gemini disse onde fica a boca (aberta e fechada, unidas). Se a 1ª tentativa achou outra coisa
+        # (olho, sobrancelha) ou nada, procura só ali, com folga, aceitando dente branco e boca pequena ("o").
+        cy0, cx0, cy1, cx1 = (int(v * n / 1000) for v, n in zip(caixa, (H, W, H, W)))
+        fy, fx = max(12, (cy1 - cy0) * 3 // 10), max(12, (cx1 - cx0) * 3 // 10)
+        ry0, rx0, ry1, rx1 = max(0, cy0 - fy), max(0, cx0 - fx), min(H, cy1 + fy), min(W, cx1 + fx)
+        if mancha and not (rx0 <= (mancha[0] + mancha[2]) / 2 <= rx1 and ry0 <= (mancha[1] + mancha[3]) / 2 <= ry1):
+            mancha = None
+        if not mancha:
+            dentro = np.zeros_like(escura)
+            dentro[ry0:ry1, rx0:rx1] = True
+            mancha = _maior_mancha((escura | dentes) & dentro, prefere=lingua | dentes)
+            if not mancha or mancha[4] < area * 0.00006:
+                return None, "boca não mexe: a imagem aberta saiu com a boca fechada"
+            mancha = (min(mancha[0], max(0, cx0)), min(mancha[1], max(0, cy0)),
+                      max(mancha[2], min(W, cx1)), max(mancha[3], min(H, cy1)))
+    # sem a caixa do Gemini só vale a 1ª tentativa: dente branco no quadro inteiro confunde com rosto de
+    # pele branca, e boca pequena confunde com olho
+    if not mancha:
         return None, "boca não mexe: a imagem aberta saiu com a boca fechada"
-    mancha = mancha[:4]
-    x0, y0, x1, y1 = mancha
+    x0, y0, x1, y1 = mancha[:4]
     mw, mh = x1 - x0, y1 - y0
     m = int(max(16, 0.3 * max(mw, mh)))
     X0, Y0 = max(0, x0 - m), max(0, y0 - m)
@@ -408,7 +432,7 @@ def job_montagem(job, tmp):
         if d.get("fechada_url"):
             bruta = os.path.join(tmp, f"d_{d['id']}_f_bruta.png")
             baixar(d["fechada_url"], bruta)
-            f, motivo = preparar_boca(a, bruta, os.path.join(tmp, f"d_{d['id']}_f.png"))
+            f, motivo = preparar_boca(a, bruta, os.path.join(tmp, f"d_{d['id']}_f.png"), caixa=d.get("boca_caixa"))
             log(f"desenho {d['id']}: {motivo}")
             if not f:
                 avisos.append({"desenho_id": d["id"], "aviso": "boca_nao_mexe", "detalhe": motivo})
