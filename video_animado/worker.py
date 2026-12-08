@@ -455,6 +455,25 @@ def _desenhar_boca_fechada(f, a, ga, caixa):
 BOCA_ERRO_BORDA = 20
 
 
+def faixas_pretas(caminho, minimo=16, teto=0.3):
+    """Linhas pretas lisas no topo e na base (letterbox que o gerador às vezes põe no 9:16): (topo, base) em px.
+    Faixa menor que `minimo` ou maior que `teto` da altura é ignorada (cena escura de verdade não é cortada)."""
+    a = np.asarray(Image.open(caminho).convert("L"), np.float32)
+    h = a.shape[0]
+    m, s = a.mean(axis=1), a.std(axis=1)
+    def conta(linhas):
+        n = 0
+        for i in linhas:
+            if m[i] >= 14 or s[i] >= 12:
+                break
+            n += 1
+        return n
+    topo, base = conta(range(h)), conta(range(h - 1, -1, -1))
+    topo = topo if minimo <= topo <= h * teto else 0
+    base = base if minimo <= base <= h * teto else 0
+    return topo, base
+
+
 def boca_por_quadro(rms, fala, adianta=2):
     """Aberta/fechada por quadro: adiantada 2 quadros, fecha nas quedas entre sílabas, mínimo 2 quadros por estado."""
     n = len(rms)
@@ -483,9 +502,13 @@ def job_montagem(job, tmp):
     TOT = min(max(c["fim"] for c in cenas), dur_video)
     imgs = {}
     avisos = []
+    corte = {}  # caminho -> (topo, base) das faixas pretas, medidas na aberta e iguais para a fechada
     for d in e["desenhos"]:
         a = os.path.join(tmp, f"d_{d['id']}_a.png")
         baixar(d["aberta_url"], a)
+        fx = faixas_pretas(a)
+        if any(fx):
+            log(f"desenho {d['id']}: faixa preta {fx[0]}px no topo e {fx[1]}px na base, cortada e ampliada para 9:16")
         f = None
         if d.get("fechada_url"):
             bruta = os.path.join(tmp, f"d_{d['id']}_f_bruta.png")
@@ -495,6 +518,9 @@ def job_montagem(job, tmp):
             if not f:
                 avisos.append({"desenho_id": d["id"], "aviso": "boca_nao_mexe", "detalhe": motivo})
         imgs[d["id"]] = (a, f)
+        for p in (a, f):
+            if p:
+                corte[p] = fx
     faltando = {c["desenho_id"] for c in cenas} - set(imgs)
     if faltando:
         raise RuntimeError(f"desenhos ausentes: {sorted(faltando)}")
@@ -526,6 +552,9 @@ def job_montagem(job, tmp):
     def img(p):
         if p not in cache:
             im = Image.open(p).convert("RGB")
+            topo, base = corte.get(p, (0, 0))
+            if topo or base:
+                im = im.crop((0, topo, im.width, im.height - base))
             s = max(W * 1.12 / im.width, H * 1.12 / im.height)
             cache[p] = im.resize((int(im.width * s), int(im.height * s)), Image.LANCZOS)
             if len(cache) > 12:
