@@ -350,6 +350,10 @@ def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None):
     ImageDraw.Draw(masc).ellipse((X0 + m // 3, Y0 + m // 3, X1 - m // 3, Y1 - m // 3), fill=255)
     masc = masc.filter(ImageFilter.GaussianBlur(max(4, m // 3)))
     mk = np.asarray(masc, np.float32) / 255
+    # olhos e sobrancelhas ficam logo acima da boca: a troca não sobe mais que alguns pixels acima dela
+    topo = np.clip((np.arange(H, dtype=np.float32) - (y0 - 16)) / 12, 0, 1)
+    mk = mk * topo[:, None]
+    masc = Image.fromarray((mk * 255).astype(np.uint8))
     # conferências: a fechada tem traço de boca no lugar, e a borda da troca bate com a aberta
     linha = float((gf[y0:y1, x0:x1] < 110).mean(axis=1).max())  # um traço horizontal enche uma linha
     borda = (mk > 0.05) & (mk < 0.95)
