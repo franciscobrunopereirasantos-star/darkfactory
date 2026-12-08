@@ -307,6 +307,24 @@ def _maior_mancha(mask, bloco=6, prefere=None):
     return melhor[:5] if melhor else None
 
 
+def _caixa_pela_diferenca(ga, gf, regiao):
+    """Boca 3D (sorriso com dente, lábio sem miolo escuro) não vira mancha escura nem branca. Se a diferença
+    entre aberta e fechada está concentrada na caixa do Gemini (bem mais densa ali que no resto do quadro),
+    a boca mexe: devolve a caixa dos pixels que mudaram. A trava de borda (erro_borda) continua valendo
+    depois, e recusa fechada redesenhada em volta da boca."""
+    ry0, rx0, ry1, rx1 = regiao
+    dif = np.abs(ga - gf) > 40
+    dentro = dif[ry0:ry1, rx0:rx1]
+    n_dentro = int(dentro.sum())
+    fora = (int(dif.sum()) - n_dentro) / max(1, dif.size - dentro.size)
+    if n_dentro < 80 or dentro.mean() < 0.03 or dentro.mean() < 3 * fora:
+        return None
+    ys, xs = np.nonzero(dentro)
+    x0, y0 = rx0 + int(np.percentile(xs, 2)), ry0 + int(np.percentile(ys, 2))
+    x1, y1 = rx0 + int(np.percentile(xs, 98)) + 1, ry0 + int(np.percentile(ys, 98)) + 1
+    return (x0, y0, x1, y1, float(n_dentro))
+
+
 def _vermelho(arr):
     r, g, b = (arr[..., i].astype(np.int16) for i in range(3))
     return (r > 170) & (r - g > 90) & (r - b > 60) & (g < 140)
@@ -352,6 +370,8 @@ def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None, caixa=Non
             dentro[ry0:ry1, rx0:rx1] = True
             mancha = _maior_mancha((escura | dentes) & dentro, prefere=lingua | dentes)
             if not mancha or mancha[4] < area * 0.00006:
+                mancha = _caixa_pela_diferenca(ga, gf, (ry0, rx0, ry1, rx1))
+            if not mancha:
                 return None, "boca não mexe: a imagem aberta saiu com a boca fechada"
             mx0, my0 = min(mancha[0], max(0, cx0)), min(mancha[1], max(0, cy0))
             mx1, my1 = max(mancha[2], min(W, cx1)), max(mancha[3], min(H, cy1))
