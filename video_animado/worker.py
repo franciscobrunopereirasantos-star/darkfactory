@@ -452,7 +452,8 @@ def job_montagem(job, tmp):
         t = f / FPS
         c = cena(t)
         aberta, fechada = imgs[c["desenho_id"]]
-        usa = aberta
+        # quem não está falando na cena fica de boca fechada (se o par de boca deu certo)
+        usa = fechada or aberta
         if c.get("boca_mexe") and fechada:
             usa = aberta if abre[f] else fechada
         base = img(usa)
