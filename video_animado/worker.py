@@ -396,12 +396,40 @@ def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None, caixa=Non
     erro_borda = float(np.abs(ga - gf)[borda].mean()) if borda.any() else 0.0
     if medidas is not None:
         medidas.update(linha=linha, erro_borda=erro_borda, caixa=(x0, y0, x1, y1))
-    if linha < 0.15:
-        return None, "boca não mexe: a imagem fechada saiu sem boca"
     if erro_borda > BOCA_ERRO_BORDA:
         return None, f"boca não mexe: a fechada foi redesenhada em volta da boca (erro {erro_borda:.0f})"
+    if linha < 0.15:
+        # A fechada saiu sem boca (pele lisa) mas igual em volta: o robô desenha a boca fechada ali,
+        # um traço na cor do contorno do próprio desenho, no lugar e na largura da boca aberta.
+        f = _desenhar_boca_fechada(f, a, ga, (x0, y0, x1, y1))
+        if medidas is not None:
+            medidas.update(boca_desenhada=True)
+        Image.composite(Image.fromarray(f), a_im, masc).save(saida_path)
+        return saida_path, f"ok, boca fechada desenhada pelo robô (a fechada saiu sem boca; boca {mw}x{mh}px; borda {erro_borda:.0f})"
     Image.composite(Image.fromarray(f), a_im, masc).save(saida_path)
     return saida_path, f"ok (desloc {dy},{dx}; boca {mw}x{mh}px; borda {erro_borda:.0f})"
+
+
+def _desenhar_boca_fechada(f, a, ga, caixa):
+    """Traço levemente curvo de boca fechada sobre a fechada sem boca, na cor do contorno do desenho."""
+    from PIL import ImageDraw
+    x0, y0, x1, y1 = caixa
+    H, W = ga.shape
+    mw, mh = x1 - x0, y1 - y0
+    # cor do contorno: os pixels mais escuros do rosto em volta da boca (nariz, queixo, linhas)
+    vy0, vy1 = max(0, y0 - 2 * mh), min(H, y1 + 2 * mh)
+    vx0, vx1 = max(0, x0 - mw), min(W, x1 + mw)
+    viz = ga[vy0:vy1, vx0:vx1]
+    escuros = viz <= np.percentile(viz, 3)
+    cor = tuple(int(c) for c in a[vy0:vy1, vx0:vx1][escuros].mean(axis=0)) if escuros.any() else (40, 30, 30)
+    esp = max(4, round(W / 200))
+    cx, cy = (x0 + x1) / 2, y0 + mh * 0.45
+    meia = mw * 0.4
+    curva = max(2.0, mh * 0.08)
+    pts = [(cx + meia * t, cy + curva * (t * t - 1) * -1 * 0.5) for t in np.linspace(-1, 1, 24)]
+    im = Image.fromarray(np.ascontiguousarray(f))
+    ImageDraw.Draw(im).line(pts, fill=cor, width=esp, joint="curve")
+    return np.asarray(im)
 
 
 BOCA_ERRO_BORDA = 20
