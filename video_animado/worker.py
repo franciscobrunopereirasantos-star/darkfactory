@@ -353,8 +353,18 @@ def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None, caixa=Non
             mancha = _maior_mancha((escura | dentes) & dentro, prefere=lingua | dentes)
             if not mancha or mancha[4] < area * 0.00006:
                 return None, "boca não mexe: a imagem aberta saiu com a boca fechada"
-            mancha = (min(mancha[0], max(0, cx0)), min(mancha[1], max(0, cy0)),
-                      max(mancha[2], min(W, cx1)), max(mancha[3], min(H, cy1)))
+            mx0, my0 = min(mancha[0], max(0, cx0)), min(mancha[1], max(0, cy0))
+            mx1, my1 = max(mancha[2], min(W, cx1)), max(mancha[3], min(H, cy1))
+            # a boca fechada pode ser mais larga que a caixa (um "o" vira um sorriso): a troca cobre o traço
+            # inteiro. Só para os lados e um pouco para cima/baixo: subir demais pega olho e óculos.
+            fech = (gf < 120) & (ga - gf > 50)
+            vx = max(16, mx1 - mx0)
+            jy0, jy1, jx0, jx1 = max(0, my0 - 12), min(H, my1 + 12), max(0, mx0 - vx), min(W, mx1 + vx)
+            ys, xs = np.nonzero(fech[jy0:jy1, jx0:jx1])
+            if len(ys) >= 15:  # traço fino: caixa dos pixels, sem exigir mancha cheia
+                mx0, my0 = min(mx0, jx0 + int(np.percentile(xs, 2))), min(my0, jy0 + int(np.percentile(ys, 2)))
+                mx1, my1 = max(mx1, jx0 + int(np.percentile(xs, 98)) + 1), max(my1, jy0 + int(np.percentile(ys, 98)) + 1)
+            mancha = (mx0, my0, mx1, my1)
     # sem a caixa do Gemini só vale a 1ª tentativa: dente branco no quadro inteiro confunde com rosto de
     # pele branca, e boca pequena confunde com olho
     if not mancha:
