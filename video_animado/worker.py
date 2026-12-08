@@ -3,6 +3,7 @@
 # processa e conclui. Contrato: src/fabrica/video-animado/README.md no app.
 #
 # Uso: python video_animado/worker.py            (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
+#      cenas[].falas opcional: trechos [[ini, fim]] em que o personagem do desenho fala; fora deles a boca fecha.
 #      VA_SIMULADO=<pasta> python ...             (teste local: lê jobs de <pasta>/jobs/*.json, grava saídas em <pasta>/saida)
 import json, math, os, re, subprocess, sys, tempfile, time, traceback, urllib.request, wave
 from pathlib import Path
@@ -428,6 +429,16 @@ def job_montagem(job, tmp):
     fala = np.percentile(voz, 35) if len(voz) else 0.02
     grito = np.percentile(voz, 80) if len(voz) else 0.05
     abre = boca_por_quadro(rms, fala)
+    # Quem fala: cena com "falas" ([[ini, fim], ...] em segundos) só abre a boca nesses trechos, que são as
+    # falas do personagem desenhado. Fora deles (outra voz, alguém fora da tela) a boca fica fechada.
+    for c in cenas:
+        if c.get("falas") is None:
+            continue
+        trechos = [(float(a) - 0.08, float(b) + 0.08) for a, b in c["falas"]]
+        for f in range(int(c["ini"] * FPS), min(len(abre), int(c["fim"] * FPS) + 1)):
+            t = f / FPS
+            if not any(a <= t <= b for a, b in trechos):
+                abre[f] = False
 
     cache = {}
     def img(p):
