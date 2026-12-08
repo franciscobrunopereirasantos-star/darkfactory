@@ -347,8 +347,9 @@ def preparar_boca(aberta_path, fechada_path, saida_path, medidas=None):
         f = np.roll(f, (ly, lx), axis=(0, 1))
         gf = np.roll(gf, (ly, lx), axis=(0, 1))
     masc = Image.new("L", a_im.size, 0)
-    ImageDraw.Draw(masc).ellipse((X0 + m // 3, Y0 + m // 3, X1 - m // 3, Y1 - m // 3), fill=255)
-    masc = masc.filter(ImageFilter.GaussianBlur(max(4, m // 3)))
+    # a parte cheia da máscara cobre a boca aberta inteira (senão sobra o contorno dela em volta da fechada)
+    ImageDraw.Draw(masc).ellipse((X0, Y0, X1, Y1), fill=255)
+    masc = masc.filter(ImageFilter.GaussianBlur(max(3, m // 4)))
     mk = np.asarray(masc, np.float32) / 255
     # olhos e sobrancelhas ficam logo acima da boca: a troca não sobe mais que alguns pixels acima dela
     topo = np.clip((np.arange(H, dtype=np.float32) - (y0 - 16)) / 12, 0, 1)
