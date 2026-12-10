@@ -23,11 +23,19 @@ jobs:
         with:
           node-version: 22
       - name: Instalar FFmpeg
-        # apt às vezes trava no espelho do Ubuntu (18/11: 14 min parado aqui); limite + 2ª tentativa sem update
-        timeout-minutes: 6
+        # apt às vezes trava ou falha no espelho do Ubuntu (18/11: 14 min parado; 10/12: erro 100 em 17 s).
+        # Até 3 tentativas, com limite de tempo, espera de 15 s e lista de pacotes atualizada entre elas.
+        timeout-minutes: 18
         run: |
-          timeout 240 sudo apt-get update -qq || true
-          timeout 240 sudo apt-get install -y -qq ffmpeg > /dev/null || timeout 120 sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
+          for tentativa in 1 2 3; do
+            timeout 120 sudo apt-get update -qq || true
+            if timeout 200 sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null; then
+              break
+            fi
+            echo "Instalação do FFmpeg falhou (tentativa $tentativa de 3)"
+            if [ "$tentativa" = 3 ]; then exit 1; fi
+            sleep 15
+          done
           ffmpeg -version | head -1
       - name: Rodar a fila
         env:
