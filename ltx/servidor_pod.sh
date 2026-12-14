@@ -47,7 +47,8 @@ export HF_HUB_ENABLE_HF_TRANSFER=1
 # (LTX ~70 GB em vez de ~136 GB; Qwen só com job de imagem).
 aviso "pesos" "Pesos sob demanda; disco livre: $(df -h /root | tail -1 | awk '{print $4}')"
 
-curl -sL "https://raw.githubusercontent.com/franciscobrunopereirasantos-star/darkfactory/${DF_RAMO:-main}/ltx/servidor_gpu.py" -o $BASE/servidor_gpu.py
+RAW="https://raw.githubusercontent.com/franciscobrunopereirasantos-star/darkfactory/${DF_RAMO:-main}/ltx"
+for f in servidor_gpu.py receitas_imagem.py h3_servico.py; do curl -sfL "$RAW/$f" -o $BASE/$f || { aviso "erro" "não baixou $f"; exit 1; }; done
 LTX_DIR=$BASE/ltx timeout 5h python -u $BASE/servidor_gpu.py > /root/servidor.log 2>&1
 CODIGO=$?
 if [ $CODIGO -ne 0 ]; then

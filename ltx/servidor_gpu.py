@@ -1,9 +1,12 @@
 # Servidor de clipes e imagens da API de geração: atende a fila de jobs "clipe" (LTX-2.5) e "imagem_gpu" (Qwen),
 # baixa e carrega cada modelo só quando um job pede, e encerra depois de GPU_OCIOSA_MIN minutos sem trabalho
 # (o servidor_pod.sh desliga a GPU na saída).
-import json, math, os, subprocess, threading, time, traceback, urllib.request
+import json, math, os, subprocess, sys, threading, time, traceback, urllib.error, urllib.request
 
 import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import receitas_imagem as receitas  # noqa: E402
 
 BASE = os.environ["FABRICA_URL"].rstrip("/")
 TOKEN = os.environ["FABRICA_WORKER_TOKEN"]
@@ -17,6 +20,13 @@ LTX_REPO = "Lightricks/LTX-2.5-Diffusers"
 # (o worker nunca liga a melhoria de prompt); upsamplers e diffusion_decoder não entram nesses pipelines.
 LTX_PASTAS_SEM_USO = {"transformer_full", "prompt_enhancer", "diffusion_decoder", "latent_upsampler", "temporal_latent_upsampler"}
 EXT_PESO = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
+# Etapa 2 (bateria 14/12): modelos novos, todos na nossa placa. O worker diz à fábrica o que sabe rodar
+# (capacidades); a fábrica só entrega esses jobs (pod antigo nunca pega um job novo).
+CAPACIDADES = ["ltx-gpu", "qwen-edit-gpu", "h3-gpu", "h3-image-gpu", "qwen21-gpu", "klein-gpu"]
+RAIZ = os.path.dirname(MODELO.rstrip("/")) or "/root/work"
+COMFY_VERSAO = "v0.48.0"
+WANGP_COMMIT = "55ec6a3"
+TORCH_CU126 = "https://download.pytorch.org/whl/cu126"
 INTERVALO_SINAL_S = 90  # progresso durante downloads (o vigia da fábrica olha 5 e 15 min)
 POD = os.environ.get("RUNPOD_POD_ID", "")
 CUSTO_HORA = float(os.environ.get("CUSTO_HORA", "0") or 0)
@@ -206,16 +216,410 @@ def tamanho_ltx(w, h):
     return max(32, int(round(w * s / 32)) * 32), max(32, int(round(h * s / 32)) * 32)
 
 
+def recortar_proporcao(img, alvo):
+    """Corte central na proporção `alvo` (largura/altura), sem esticar e sem faixa."""
+    w, h = img.size
+    if abs(w / h - alvo) < 1e-3:
+        return img
+    if w / h > alvo:
+        nw = max(16, round(h * alvo))
+        x = (w - nw) // 2
+        return img.crop((x, 0, x + nw, h))
+    nh = max(16, round(w / alvo))
+    y = (h - nh) // 2
+    return img.crop((0, y, w, y + nh))
+
+
+def ajustar_tamanho(img, w, h):
+    """Corta no centro na proporção pedida e reduz/aumenta para w x h (a imagem entra igual nos dois motores)."""
+    from PIL import Image
+    img = recortar_proporcao(img, w / h)
+    return img if img.size == (w, h) else img.resize((w, h), Image.LANCZOS)
+
+
+def rodar(cmd, cwd=None, env=None, limite_s=3600):
+    """Roda um comando de instalação; na falha, levanta erro com o fim da saída."""
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=limite_s)
+    if r.returncode != 0:
+        raise RuntimeError(f"{' '.join(map(str, cmd))[:200]} falhou ({r.returncode}): {(r.stdout + r.stderr)[-1200:]}")
+    return r.stdout
+
+
+class MemoriaMax:
+    """Pico de memória da placa (nvidia-smi, vale também para os processos do ComfyUI e do WanGP)."""
+
+    def __init__(self):
+        self.pico = 0
+        threading.Thread(target=self._laco, daemon=True).start()
+
+    def zerar(self):
+        self.pico = 0
+
+    def _laco(self):
+        while True:
+            try:
+                usado = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                       capture_output=True, text=True, timeout=10).stdout.split()
+                self.pico = max(self.pico, int(usado[0]) / 1024)
+            except Exception:  # noqa
+                pass
+            time.sleep(3)
+
+
+memoria = None
+
+
+def espaco_livre_gb():
+    import shutil
+    return shutil.disk_usage(RAIZ if os.path.isdir(RAIZ) else "/").free / 1e9
+
+
+def garantir_espaco(gb, manter=()):
+    """Disco do pod é de 200 GB e todos os modelos juntos passam de 260 GB: antes de baixar, apaga os pesos de
+    modelos que não estão em uso (eles voltam a ser baixados se outro job pedir)."""
+    import glob, shutil
+    if espaco_livre_gb() >= gb + 15:
+        return
+    candidatos = [MODELO, QWEN_DIR, os.path.join(RAIZ, "Wan2GP", "ckpts")]
+    candidatos += glob.glob(os.path.join(RAIZ, "ComfyUI", "models", "*", "*.safetensors"))
+    manter = [os.path.abspath(m) for m in manter]
+    for c in sorted(candidatos, key=lambda x: -pasta_gb(x) if os.path.isdir(x) else -os.path.getsize(x)):
+        if espaco_livre_gb() >= gb + 15:
+            break
+        if not os.path.exists(c) or any(os.path.abspath(c) == m or os.path.abspath(c).startswith(m + os.sep) for m in manter):
+            continue
+        print(f"[servidor] disco cheio: apagando {c}", flush=True)
+        if os.path.isdir(c):
+            shutil.rmtree(c, ignore_errors=True)
+        else:
+            os.remove(c)
+    if espaco_livre_gb() < gb:
+        raise RuntimeError(f"sem disco: precisa de {gb:.0f} GB, livre {espaco_livre_gb():.0f} GB")
+
+
+class Comfy:
+    """Imagem (H3-Image, Qwen 2.1, Klein) num ComfyUI v0.48.0 com ambiente próprio, em 127.0.0.1:8188.
+    Instalado e ligado só quando chega o 1º job de um desses modelos."""
+
+    URL = "http://127.0.0.1:8188"
+
+    def __init__(self):
+        self.dir = os.path.join(RAIZ, "ComfyUI")
+        self.venv = os.path.join(RAIZ, "comfy-venv")
+        self.proc = None
+        self.conferido = False
+
+    def http(self, caminho, corpo=None, bruto=False, espera=60):
+        r = urllib.request.Request(self.URL + caminho, data=None if corpo is None else json.dumps(corpo).encode(),
+                                   headers={"content-type": "application/json"})
+        try:
+            b = urllib.request.urlopen(r, timeout=espera).read()
+        except urllib.error.HTTPError as erro:
+            raise RuntimeError(f"ComfyUI HTTP {erro.code}: {erro.read()[:1500].decode(errors='replace')}")
+        return b if bruto else json.loads(b or b"{}")
+
+    def instalar(self, job_id):
+        if os.path.isfile(os.path.join(self.venv, ".ok")):
+            return 0.0
+        t = time.time()
+        garantir_espaco(12)
+        with SinalDownload(job_id, "o ComfyUI", self.venv):
+            if not os.path.isdir(self.dir):
+                rodar(["git", "clone", "-q", "--depth", "1", "-b", COMFY_VERSAO, "https://github.com/Comfy-Org/ComfyUI", self.dir])
+            rodar([sys.executable, "-m", "venv", self.venv])
+            pip = os.path.join(self.venv, "bin", "pip")
+            rodar([pip, "install", "-q", "-U", "pip"])
+            rodar([pip, "install", "-q", "torch", "torchvision", "--index-url", TORCH_CU126])
+            rodar([pip, "install", "-q", "-r", "requirements.txt", "huggingface_hub[hf_transfer]"], cwd=self.dir)
+        open(os.path.join(self.venv, ".ok"), "w").write("ok")
+        return time.time() - t
+
+    def ligar(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        log = open("/root/comfy.log", "a")
+        self.proc = subprocess.Popen([os.path.join(self.venv, "bin", "python"), "main.py", "--listen", "127.0.0.1", "--port", "8188",
+                                      "--disable-auto-launch"], cwd=self.dir, stdout=log, stderr=subprocess.STDOUT)
+        for _ in range(150):
+            try:
+                self.http("/system_stats", espera=5)
+                break
+            except Exception:  # noqa
+                if self.proc.poll() is not None:
+                    raise RuntimeError("ComfyUI não subiu: " + open("/root/comfy.log").read()[-1500:])
+                time.sleep(2)
+        else:
+            raise RuntimeError("ComfyUI não respondeu em 5 min")
+        if not self.conferido:  # antes de baixar pesos: toda receita bate com este ComfyUI?
+            grafos = [receitas.receita(m, "x", refs, 1, 768, 1344) for m in receitas.MODELOS for refs in ([], ["a.png", "b.png"])]
+            ruins = receitas.conferir_nos(self.http("/object_info", espera=120), grafos)
+            if ruins:
+                raise RuntimeError("receita não bate com o ComfyUI: " + "; ".join(ruins)[:1500])
+            self.conferido = True
+
+    def baixar(self, modelo, job_id):
+        from huggingface_hub import hf_hub_download
+        import shutil
+        faltam = [(r, c, p) for r, c, p in receitas.MODELOS[modelo][1]
+                  if not os.path.isfile(os.path.join(self.dir, "models", p, os.path.basename(c)))]
+        if not faltam:
+            return 0.0
+        t = time.time()
+        precisa = {"h3-image-gpu": 49, "qwen21-gpu": 17, "klein-gpu": 11}.get(modelo, 50)
+        garantir_espaco(precisa, manter=[os.path.join(self.dir, "models", p, os.path.basename(c)) for _, c, p in receitas.MODELOS[modelo][1]])
+        tmp = os.path.join(RAIZ, "baixando", modelo)
+        with SinalDownload(job_id, f"os pesos do {modelo}", tmp):
+            for repo, cam, pasta in faltam:
+                dest = os.path.join(self.dir, "models", pasta, os.path.basename(cam))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.move(hf_hub_download(repo, cam, local_dir=tmp, token=os.environ.get("HF_TOKEN") or None), dest)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return time.time() - t
+
+    def liberar(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.http("/free", {"unload_models": True, "free_memory": True})
+                time.sleep(3)
+            except Exception as erro:  # noqa
+                print("[servidor] ComfyUI /free falhou:", erro, flush=True)
+
+    def gerar_imagem(self, motor, job, modelo):
+        from PIL import Image
+        import io, urllib.parse
+        e = job.get("entrada") or {}
+        tempos = {}
+        largura = max(256, int(e.get("largura") or 768) // 16 * 16)
+        altura = max(256, int(e.get("altura") or 1344) // 16 * 16)
+        if e.get("aspecto") == "9:16" and largura > altura or e.get("aspecto") == "16:9" and largura < altura:
+            largura, altura = altura, largura
+        seed = int(e.get("seed") or 42)
+        texto = str(e.get("prompt_exato") or e.get("prompt") or "").strip()
+        tempos["instalar_s"] = round(self.instalar(job["id"]), 1)
+        motor.preparar(f"comfy:{modelo}")
+        t = time.time()
+        self.ligar()
+        tempos["ligar_comfy_s"] = round(time.time() - t, 1)
+        tempos["baixar_s"] = round(self.baixar(modelo, job["id"]), 1)
+        refs = []
+        for i, u in enumerate(e.get("referencias_url") or [], 1):
+            nome = f"ref-{job['id']}-{i}.png"
+            baixar_imagem(u).save(os.path.join(self.dir, "input", nome))
+            refs.append(nome)
+        grafo = receitas.receita(modelo, texto, refs, seed, largura, altura, prefixo=job["id"])
+        primeira = motor.tipo != f"comfy:{modelo}"
+        progresso(job["id"], f"gerando na {estado['gpu']} ({modelo}{', carregando o modelo' if primeira else ''})")
+        t1 = time.time()
+        pid = self.http("/prompt", {"prompt": grafo})["prompt_id"]
+        arq = None
+        while time.time() - t1 < 900:
+            h = self.http(f"/history/{pid}").get(pid)
+            if h and h.get("status", {}).get("status_str") == "error":
+                raise RuntimeError("ComfyUI: " + str([x[1].get("exception_message") for x in h["status"]["messages"]
+                                                       if x[0] == "execution_error"])[:1200])
+            ims = [i for saida in (h or {}).get("outputs", {}).values() for i in saida.get("images", [])]
+            if ims:
+                arq = self.http("/view?" + urllib.parse.urlencode({k: ims[0][k] for k in ("filename", "subfolder", "type")}), bruto=True)
+                break
+            marcar(f"job {job['id']} gerando")
+            time.sleep(0.5)
+        if arq is None:
+            self.http("/interrupt", {})
+            raise RuntimeError("ComfyUI passou de 15 minutos")
+        gpu_s = time.time() - t1
+        motor.tipo = f"comfy:{modelo}"
+        tempos["gerar_s" if not primeira else "carregar_e_gerar_s"] = round(gpu_s, 1)
+        bruta = Image.open(io.BytesIO(arq)).convert("RGB")
+        img = ajustar_tamanho(bruta, largura, altura)
+        for r in refs:
+            try:
+                os.remove(os.path.join(self.dir, "input", r))
+            except OSError:
+                pass
+        nome = receitas.MODELOS[modelo][0]
+
+        def finalizar():
+            caminho = f"/root/imagem-{job['id']}.png"
+            img.save(caminho)
+            url = enviar(job["id"], caminho, "imagem.png", "image/png")
+            os.remove(caminho)
+            return {"url": url, "largura": img.width, "altura": img.height, "modelo": modelo, "passos": receitas.PASSOS[nome],
+                    "seed": seed, "tamanho_gerado": list(bruta.size), "prompt_enviado": texto, "tempos": tempos,
+                    "memoria_max_gb": round(memoria.pico, 1) if memoria else None, "comfyui": COMFY_VERSAO}
+
+        return finalizar, gpu_s
+
+
+class H3Video:
+    """MiniMax H3 (vídeo) no WanGP (commit fixo), em ambiente e processo próprios (h3_servico.py).
+    Instalado, baixado e carregado só quando chega o 1º clipe h3-gpu; encerrado ao trocar de modelo."""
+
+    def __init__(self):
+        self.dir = os.path.join(RAIZ, "Wan2GP")
+        self.venv = os.path.join(RAIZ, "wangp-venv")
+        self.proc = None
+        self.respostas = None
+
+    def instalar(self, job_id):
+        if os.path.isfile(os.path.join(self.venv, ".ok")):
+            return 0.0
+        t = time.time()
+        garantir_espaco(15)
+        with SinalDownload(job_id, "o WanGP", self.venv):
+            if not os.path.isdir(self.dir):
+                rodar(["git", "clone", "-q", "https://github.com/deepbeepmeep/Wan2GP.git", self.dir])
+            rodar(["git", "checkout", "-q", WANGP_COMMIT], cwd=self.dir)
+            rodar([sys.executable, "-m", "venv", self.venv])
+            pip = os.path.join(self.venv, "bin", "pip")
+            rodar([pip, "install", "-q", "-U", "pip"])
+            rodar([pip, "install", "-q", "torch==2.7.1", "torchvision==0.22.1", "torchaudio==2.7.1", "--index-url", TORCH_CU126])
+            rodar([pip, "install", "-q", "--ignore-installed", "PyJWT", "-r", "requirements.txt"], cwd=self.dir)
+        open(os.path.join(self.venv, ".ok"), "w").write("ok")
+        return time.time() - t
+
+    def ligar(self):
+        import queue
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        servico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "h3_servico.py")
+        env = dict(os.environ, WANGP_DIR=self.dir, H3_SAIDA=os.path.join(RAIZ, "h3_saida"))
+        self.proc = subprocess.Popen([os.path.join(self.venv, "bin", "python"), "-u", servico], cwd=self.dir, env=env,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        self.respostas = queue.Queue()
+        log = open("/root/h3.log", "a")
+
+        def ler():
+            for linha in self.proc.stdout:
+                if linha.startswith("##H3 "):
+                    self.respostas.put(json.loads(linha[5:]))
+                else:
+                    log.write(linha)
+                    log.flush()
+            self.respostas.put({"ok": False, "erro": "processo do H3 terminou: " + open("/root/h3.log").read()[-1200:]})
+        threading.Thread(target=ler, daemon=True).start()
+        r = self.respostas.get(timeout=900)
+        if not r.get("pronto"):
+            raise RuntimeError(r.get("erro") or "WanGP não iniciou")
+
+    def parar(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+        torch.cuda.empty_cache()
+
+    def gerar_clipe(self, motor, job):
+        import imageio_ffmpeg
+        e = job.get("entrada") or {}
+        tempos = {}
+        dur = int(max(5, min(15, math.ceil(float(e.get("duracao_s") or 5)))))
+        seed = int(e.get("seed") or 1000)
+        prompt = str(e.get("prompt_exato") or "").strip() or prompt_h3(e)
+        vertical = e.get("aspecto", "9:16") != "16:9"
+        w, h = (720, 1280) if vertical else (1280, 720)
+        tempos["instalar_s"] = round(self.instalar(job["id"]), 1)
+        motor.preparar("h3")
+        t = time.time()
+        self.ligar()
+        tempos["ligar_wangp_s"] = round(time.time() - t, 1)
+        imagem = f"/root/h3-inicio-{job['id']}.png"
+        ajustar_tamanho(baixar_imagem(e["imagem_url"]), w, h).save(imagem)
+        primeira = motor.tipo != "h3"
+        ckpts = os.path.join(self.dir, "ckpts")
+        if primeira and pasta_gb(ckpts) < 40:
+            garantir_espaco(50, manter=[ckpts, self.dir, self.venv])
+        progresso(job["id"], f"gerando na {estado['gpu']} (h3-gpu{', baixando/carregando o modelo' if primeira else ''})")
+        t1 = time.time()
+        pedido = {"prompt": prompt, "imagem": imagem, "seed": seed, "resolucao": f"{w}x{h}", "duracao_s": dur}
+        self.proc.stdin.write(json.dumps(pedido, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        with (SinalDownload(job["id"], "os pesos do H3", ckpts) if primeira else _Nada()):
+            while True:
+                r = self.respostas.get(timeout=1800)
+                if "progresso" in r:
+                    progresso(job["id"], f"gerando na {estado['gpu']} (h3-gpu, {r['progresso']})")
+                    continue
+                break
+        if not r.get("ok"):
+            raise RuntimeError(r.get("erro") or "H3 falhou")
+        gpu_s = time.time() - t1
+        motor.tipo = "h3"
+        tempos["carregar_e_gerar_s" if primeira else "gerar_s"] = round(gpu_s, 1)
+        tempos["ate_passo1_s"] = r.get("ate_passo1_s")
+        bruto = r["arquivo"]
+
+        def finalizar():
+            final = f"/root/clipe-{job['id']}.mp4"
+            subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", bruto,
+                            "-vf", f"scale={w}:{h}:flags=lanczos,setsar=1", "-r", "24", "-t", str(dur),
+                            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-c:v", "libx264", "-crf", "16",
+                            "-preset", "medium", "-pix_fmt", "yuv420p", "-movflags", "+faststart", final], check=True)
+            url = enviar(job["id"], final, "clipe.mp4")
+            for f in (bruto, final, imagem):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            return {"url": url, "duracao_s": float(dur), "largura": w, "altura": h, "modelo": r.get("modelo"), "motor": "h3-gpu",
+                    "passos": r.get("passos"), "seed": seed, "resolucao": f"{w}x{h}", "prompt_enviado": prompt, "tem_audio": True,
+                    "tempos": tempos, "memoria_max_gb": round(memoria.pico, 1) if memoria else None, "wangp": WANGP_COMMIT}
+
+        return finalizar, gpu_s
+
+
+class _Nada:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+def prompt_h3(e):
+    """Igual ao promptH3 da fábrica (src/fabrica/geracao/prompt-h3.ts), para clipe h3-gpu sem prompt_exato."""
+    fala = str(e.get("fala_texto") or "").strip()
+    voz = str(e.get("voz_descricao") or "").strip() or "natural voice"
+    cena = " ".join(x for x in [
+        f"[Shot 1] {str(e.get('prompt_movimento') or '').strip()}",
+        f"The speaker says (S1) <d>[Portuguese] {fala}</d> The speech completes naturally within the shot with precise lip synchronization." if fala else "",
+        "The camera holds still, one single continuous take.",
+    ] if x)
+    som = (f"clear synchronized close voice of the speaker (S1): Brazilian Portuguese, São Paulo accent, {voz}." if fala
+           else "ambient sound only.")
+    return f"integrated_multimodal_description: {cena}\noverall_soundscape: {som}\nnon_diegetic_music: None."
+
+
 class Motor:
     """Mantém um pipeline carregado (LTX image-to-video, text-to-video ou Qwen de imagem) e troca quando precisa."""
 
     def __init__(self):
         self.pipe, self.tipo, self.modo, self.lightning = None, None, "bf16", False
         self.vram = torch.cuda.get_device_properties(0).total_memory / 2**30
+        self.comfy, self.h3 = Comfy(), H3Video()
+
+    def preparar(self, alvo):
+        """Um modelo na memória por vez: antes de usar `alvo` (i2v/t2v/qwen/comfy:<modelo>/h3), solta o que estiver
+        carregado em outro lugar (pipeline do diffusers, modelos do ComfyUI ou o processo do WanGP)."""
+        if alvo == self.tipo:
+            return
+        if self.pipe is not None and (alvo.startswith("comfy:") or alvo == "h3"):
+            del self.pipe
+            self.pipe = None
+            torch.cuda.empty_cache()
+        if (self.tipo or "").startswith("comfy:"):
+            self.comfy.liberar()
+        if self.tipo == "h3" and alvo != "h3":
+            self.h3.parar()
+        if alvo.startswith("comfy:") or alvo == "h3":
+            self.tipo = None if alvo != self.tipo else self.tipo
 
     def carregar(self, tipo, job_id=None):
         if self.tipo == tipo:
             return
+        self.preparar(tipo)
         if self.pipe is not None:
             del self.pipe
             self.pipe, self.tipo = None, None
@@ -441,6 +845,8 @@ def congelar_audio(transformer, limpo):
 
 
 def gerar_clipe(motor, job):
+    if (job.get("entrada") or {}).get("motor") == "h3-gpu":
+        return motor.h3.gerar_clipe(motor, job)
     from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
     from diffusers.utils import encode_video, load_image
     import imageio_ffmpeg
@@ -457,13 +863,17 @@ def gerar_clipe(motor, job):
     dur = max(2.0, min(10.0, float(e.get("duracao_s") or 5)))
     seed = int(e.get("seed") or 1000)
     prompt = e.get("prompt_movimento") or e.get("prompt") or ""
+    # prompt_exato (bateria 14/12): o texto vai como veio, sem nenhum acréscimo do worker. Sem ele, nada muda.
+    exato = str(e.get("prompt_exato") or "").strip()
     # Voz nativa (padrão das novelas desde 18/11): o próprio LTX gera a fala junto com o vídeo (boca sincronizada).
     nativa = audio_fixo is None and bool(e.get("voz_nativa")) and bool(str(e.get("fala_texto") or "").strip())
-    if audio_fixo is not None:
+    if exato:
+        prompt = exato
+    elif audio_fixo is not None:
         prompt = (prompt.rstrip(". ") + ". Only this character speaks, perfect lip sync"
                   + (", saying: \"" + str(e["fala_texto"]).strip() + "\"" if str(e.get("fala_texto") or "").strip() else "")
                   + ". The mouth moves only while the voice is heard and is closed and still before and after.")
-    if nativa:
+    if nativa and not exato:
         prompt = (prompt.rstrip(". ") + ". Only this character speaks, in Brazilian Portuguese, with "
                   + (e.get("voz_descricao") or "an expressive voice") + ", perfect lip sync, saying: \""
                   + str(e["fala_texto"]).strip() + "\" Comedic soap-opera tone, quiet room ambience, no music.")
@@ -492,14 +902,20 @@ def gerar_clipe(motor, job):
     if e.get("imagem_url"):
         img = load_image(e["imagem_url"]).convert("RGB")
         img = ajustar_orientacao(img, e.get("aspecto"))
+        if exato and e.get("aspecto") in ("9:16", "16:9"):
+            img = recortar_proporcao(img, 9 / 16 if e.get("aspecto") == "9:16" else 16 / 9)  # sem esticar, sem faixa
         w, h = tamanho_ltx(*img.size)
         if (w, h) != img.size:
             img = img.resize((w, h))
+        t_carga = time.time()
         alta = carregar_motor(motor, "i2v", alta, job)
+        carga_s = time.time() - t_carga
         kwargs.update(image=img, width=w, height=h)
     else:
         w, h = (768, 1376) if vertical else (1376, 768)
+        t_carga = time.time()
         alta = carregar_motor(motor, "t2v", alta, job)
+        carga_s = time.time() - t_carga
         kwargs.update(width=w, height=h)
     if not alta and "num_inference_steps" in kwargs:  # caiu para o rápido ao carregar
         for k in ("num_inference_steps", "negative_prompt"):
@@ -525,6 +941,7 @@ def gerar_clipe(motor, job):
             gancho.remove()
     alta = kwargs.pop("_alta_final", alta)
     gpu_s = time.time() - t1
+    passos_usados = kwargs.get("num_inference_steps") or len(DISTILLED_SIGMA_VALUES)
     quadros_np = video[0]
     audio_np = audio_ltx[0].float().cpu() if (nativa and audio_ltx is not None) else None
     taxa_audio = getattr(getattr(motor.pipe, "vocoder", None), "config", None)
@@ -559,7 +976,11 @@ def gerar_clipe(motor, job):
         return {"url": url, "duracao_s": round(quadros / 24, 3), "largura": ew, "altura": eh, "quadros": quadros,
                 "modo": modo + ("+alta" if alta else "") + ("+voz" if audio_np is not None else "")
                 + ("+voz-fixa" if audio_fixo is not None else ""), "seed": seed,
-                "tem_audio": tem_audio, "voz_fixa": audio_fixo is not None}
+                "tem_audio": tem_audio, "voz_fixa": audio_fixo is not None,
+                # registro (bateria 14/12): o que foi enviado ao modelo e quanto levou
+                "motor": "ltx-gpu", "modelo": LTX_REPO, "passos": passos_usados, "resolucao": f"{w}x{h}",
+                "prompt_enviado": prompt, "tempos": {"baixar_e_carregar_s": round(carga_s, 1), "gerar_s": round(gpu_s, 1)},
+                "memoria_max_gb": round(memoria.pico, 1) if memoria else None}
 
     return finalizar, gpu_s
 
@@ -624,6 +1045,9 @@ def baixar_imagem(url):
 
 def gerar_imagem(motor, job):
     e = job.get("entrada") or {}
+    modelo = e.get("modelo_imagem") or e.get("modelo") or "qwen-edit-gpu"
+    if modelo in receitas.MODELOS:
+        return motor.comfy.gerar_imagem(motor, job, modelo)
     vertical = e.get("aspecto") == "9:16"
     largura = int(e.get("largura") or (768 if vertical else 1376))
     altura = int(e.get("altura") or (1376 if vertical else 768))
@@ -636,10 +1060,13 @@ def gerar_imagem(motor, job):
     rapido = motor.lightning
     refs = [baixar_imagem(u) for u in (e.get("referencias_url") or [])][:3]
     prompt = (e.get("prompt") or "").strip()
-    if refs:
-        prompt = ("Keep the exact faces, hair and outfits of the characters in the reference image(s). " + prompt)
-    if e.get("estilo"):
-        prompt += f" Style: {e['estilo']}."
+    if str(e.get("prompt_exato") or "").strip():
+        prompt = str(e["prompt_exato"]).strip()  # como veio, sem acréscimos
+    else:
+        if refs:
+            prompt = ("Keep the exact faces, hair and outfits of the characters in the reference image(s). " + prompt)
+        if e.get("estilo"):
+            prompt += f" Style: {e['estilo']}."
     kw = dict(prompt=prompt, width=largura, height=altura, num_inference_steps=passos,
               true_cfg_scale=1.0 if rapido else 4.0, negative_prompt=" ",
               generator=torch.Generator("cuda").manual_seed(seed))
@@ -680,11 +1107,26 @@ def concluir_falha(job_id):
         print("[servidor] concluir falhou:", e, flush=True)
 
 
+def capacidade_carregada(motor):
+    t = motor.tipo or ""
+    if not t:
+        return None
+    if t == "qwen":
+        return (["imagem_gpu"], ["qwen-edit-gpu"])
+    if t.startswith("comfy:"):
+        return (["imagem_gpu"], [t[6:]])
+    if t == "h3":
+        return (["clipe"], ["h3-gpu"])
+    return (["clipe"], ["ltx-gpu"])
+
+
 def main():
+    global memoria
     from concurrent.futures import ThreadPoolExecutor
     estado["gpu"] = torch.cuda.get_device_name(0)
     threading.Thread(target=batimento, daemon=True).start()
     threading.Thread(target=vigia_trava, daemon=True).start()
+    memoria = MemoriaMax()
     motor = Motor()
     # Etapa 1 (14/12): nada é baixado nem carregado ao ligar. O 1º job da fila decide o modelo (LTX ou Qwen);
     # uma sessão só de imagens não baixa o LTX, e uma só de clipes não baixa o Qwen.
@@ -716,16 +1158,14 @@ def main():
             pendentes = [f for f in pendentes if not f.done()]
         # Primeiro pede o tipo do modelo que já está carregado (evita trocar LTX<->Qwen a cada job, que custa
         # minutos de GPU); só quando acabar esse tipo pede o outro.
-        if motor.tipo == "qwen":
-            ordem = (["imagem_gpu"], ["clipe", "imagem_gpu"])
-        elif motor.tipo:
-            ordem = (["clipe"], ["clipe", "imagem_gpu"])
-        else:  # nada carregado ainda: a ordem da fila (fabrica_geracao_pegar) decide
-            ordem = (["clipe", "imagem_gpu"],)
+        # Primeiro pede jobs do modelo que já está carregado (trocar de modelo custa minutos de GPU);
+        # só quando acabarem pede qualquer job que este worker sabe rodar.
+        atual = capacidade_carregada(motor)
+        ordem = ([atual] if atual else []) + [(["clipe", "imagem_gpu"], CAPACIDADES)]
         job = None
-        for tipos in ordem:
+        for tipos, capacidades in ordem:
             try:
-                r = api("jobs/pegar", {"tipos": tipos, "gpu": estado["gpu"], "pod_id": POD})
+                r = api("jobs/pegar", {"tipos": tipos, "gpu": estado["gpu"], "pod_id": POD, "capacidades": capacidades})
             except Exception as e:  # noqa
                 print("[servidor] pegar falhou:", e, flush=True)
                 r = {}
@@ -750,6 +1190,8 @@ def main():
             continue
         estado["estado"] = "ligada"
         t_job = time.time()
+        if memoria:
+            memoria.zerar()
         try:
             progresso(job["id"], f"gerando na {estado['gpu']}")
             if job.get("tipo") == "imagem_gpu":
