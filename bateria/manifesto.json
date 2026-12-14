@@ -1,0 +1,6 @@
+{"imagens": {"qwen21-gpu__A1": "https://www.getdarkfactory.com/api/public/fabrica/arquivo/geracao/4dafab72-0ce1-4d1e-967c-3015e09893d5/imagem.png",
+             "klein-gpu__A1": "https://www.getdarkfactory.com/api/public/fabrica/arquivo/geracao/eb810859-b10e-45a3-ab41-a5c360c75b57/imagem.png",
+             "h3-image-gpu__A1": "https://www.getdarkfactory.com/api/public/fabrica/arquivo/geracao/a027a2df-2ea7-4316-8a00-08d4311abed2/imagem.png"},
+ "clipes": {"qwen21-gpu__ltx-gpu__A1": "https://www.getdarkfactory.com/api/public/fabrica/arquivo/geracao/55944632-4e6d-48f2-bdb3-ba45895eb814/clipe.mp4",
+            "qwen21-gpu__h3-gpu__A1": "https://www.getdarkfactory.com/api/public/fabrica/arquivo/geracao/15ac8bb2-96a5-4622-bb43-3e19fdcebe6b/clipe.mp4"},
+ "videos": {}}
