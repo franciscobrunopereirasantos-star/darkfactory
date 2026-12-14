@@ -1,10 +1,13 @@
 name: Subir arquivos para a fábrica
 on:
+  push:
+    branches: [main]
+    paths: ["entrada/**"]   # arquivo do PC: coloque em entrada/<pasta>/ e faça push; sobe sozinho
   workflow_dispatch:
     inputs:
       pasta:
         description: "Pasta do repositório com os arquivos"
-        required: true
+        required: false
       pedido_id:
         description: "Pedido da fábrica onde guardar"
         default: "1680e5d2-169b-4791-b497-e55cf8e89be5"
@@ -17,6 +20,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -26,4 +31,10 @@ jobs:
           FABRICA_WORKER_TOKEN: ${{ secrets.FABRICA_WORKER_TOKEN }}
           PEDIDO_ID: ${{ inputs.pedido_id }}
           PREFIXO: ${{ inputs.prefixo }}
-        run: node ferramentas/subir.mjs "${{ inputs.pasta }}"
+          PASTA: ${{ inputs.pasta }}
+        run: |
+          if [ -n "$PASTA" ]; then pastas="$PASTA"
+          else pastas=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- entrada | xargs -r -n1 dirname | sort -u); fi
+          PEDIDO_ID="${PEDIDO_ID:-1680e5d2-169b-4791-b497-e55cf8e89be5}"
+          export PEDIDO_ID
+          for d in $pastas; do echo "== $d"; node ferramentas/subir.mjs "$d"; done

@@ -6,7 +6,7 @@ import { enviarArquivo } from "../src/api.mjs";
 const pasta = process.argv[2];
 const pedido = process.env.PEDIDO_ID;
 const prefixo = process.env.PREFIXO || "";
-const tipos = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".mp4": "video/mp4", ".mp3": "audio/mpeg" };
+const tipos = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".mp4": "video/mp4", ".mp3": "audio/mpeg", ".srt": "text/plain; charset=utf-8", ".wav": "audio/wav" };
 const urls = {};
 for (const f of fs.readdirSync(pasta).sort()) {
   const t = tipos[path.extname(f).toLowerCase()];
