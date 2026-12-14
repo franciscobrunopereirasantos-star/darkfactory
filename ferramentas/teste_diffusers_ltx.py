@@ -7,7 +7,7 @@ spec = importlib.util.spec_from_file_location("sel", "ltx/servidor_gpu.py")
 src = open("ltx/servidor_gpu.py").read()
 ini = src.index("LTX_PASTAS_SEM_USO =")
 fim = src.index("def pasta_gb(")
-ns = {}
+ns = {"os": os, "MODELO": "/tmp/ltx"}
 exec(src[ini:src.index("INTERVALO_SINAL_S")] , ns)
 exec(src[src.index("def escolher_pesos("):fim], ns)
 tok = os.environ.get("HF_TOKEN") or None
