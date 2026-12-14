@@ -3,3 +3,6 @@ node_modules/
 *.wav
 *.mp3
 .env
+
+# arquivos que vêm do PC para subir na Fábrica (subir.yml)
+!entrada/**
