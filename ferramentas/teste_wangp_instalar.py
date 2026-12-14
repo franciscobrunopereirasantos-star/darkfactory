@@ -2,7 +2,8 @@
 # e importa o código do H3 (onde a prova de 14/12 quebrou: torchaudio incompatível).
 import os, subprocess, sys, types
 src = open("ltx/servidor_gpu.py").read()
-ini, fim = src.index("    def instalar(self, job_id):\n        if os.path.isfile(os.path.join(self.venv"), src.index("    def ligar(self):\n        import queue")
+base = src.index("class H3Video")
+ini, fim = src.index("    def instalar(self, job_id):", base), src.index("    def ligar(self):", base)
 corpo = src[ini:fim]
 ns = {"os": os, "sys": sys, "time": __import__("time"), "subprocess": subprocess}
 exec(src[src.index("def rodar("):src.index("class MemoriaMax")], ns)
