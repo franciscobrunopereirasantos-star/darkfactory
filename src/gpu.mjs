@@ -15,6 +15,7 @@ export function ociosoMin(env = process.env) {
   return env.GPU_OCIOSA_MIN || "10";
 }
 const BASE = (process.env.FABRICA_URL || "").replace(/\/$/, "");
+const RAMO = /^[\w.-]+$/.test(process.env.DF_RAMO || "") ? process.env.DF_RAMO : "main";
 
 async function main() {
   const d = await gql(`query { myself { pods { id name desiredStatus } } }`);
@@ -42,11 +43,12 @@ async function main() {
 function ligarPodServidor(volume) {
   return ligarPod({
     nome: NOME,
-    cmd: "bash -c 'curl -sL https://raw.githubusercontent.com/franciscobrunopereirasantos-star/darkfactory/main/ltx/servidor_pod.sh | bash'",
+    // DF_RAMO: só para testar um branch num pod de teste; vazio = main (produção)
+    cmd: `bash -c 'curl -sL https://raw.githubusercontent.com/franciscobrunopereirasantos-star/darkfactory/${RAMO}/ltx/servidor_pod.sh | bash'`,
     env: {
       FABRICA_URL: BASE, FABRICA_WORKER_TOKEN: process.env.FABRICA_WORKER_TOKEN,
       RUNPOD_API_KEY: process.env.RUNPOD_API_KEY, HF_TOKEN: process.env.HF_TOKEN,
-      GPU_OCIOSA_MIN: ociosoMin(),
+      GPU_OCIOSA_MIN: ociosoMin(), DF_RAMO: RAMO,
     },
     volume,
   });

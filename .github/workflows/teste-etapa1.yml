@@ -1,0 +1,22 @@
+name: Teste etapa 1 (sem GPU)
+on:
+  push:
+    branches: [etapa1-gpu]
+jobs:
+  teste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Simulação do servidor (torch/diffusers/API falsos)
+        run: python -I ltx/teste_etapa1.py
+      - name: Instalar diffusers como no pod (CPU)
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "git+https://github.com/huggingface/diffusers" transformers accelerate sentencepiece peft huggingface_hub
+      - name: diffusers real monta o LTX só com o que baixamos
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python ferramentas/teste_diffusers_ltx.py

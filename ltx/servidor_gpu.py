@@ -1,5 +1,6 @@
-# Servidor de clipes da API de geração: carrega o LTX-2.5 uma vez, atende a fila de jobs "clipe"
-# e encerra depois de GPU_OCIOSA_MIN minutos sem trabalho (o pod.sh desliga a GPU na saída).
+# Servidor de clipes e imagens da API de geração: atende a fila de jobs "clipe" (LTX-2.5) e "imagem_gpu" (Qwen),
+# baixa e carrega cada modelo só quando um job pede, e encerra depois de GPU_OCIOSA_MIN minutos sem trabalho
+# (o servidor_pod.sh desliga a GPU na saída).
 import json, math, os, subprocess, threading, time, traceback, urllib.request
 
 import torch
@@ -10,6 +11,13 @@ MODELO = os.environ.get("LTX_DIR", "/workspace/ltx")
 QWEN_DIR = os.environ.get("QWEN_DIR", os.path.join(os.path.dirname(MODELO.rstrip("/")), "qwen"))
 QWEN_REPO = "Qwen/Qwen-Image-Edit-2509"
 LIGHTNING = ("lightx2v/Qwen-Image-Lightning", "Qwen-Image-Edit-2509/Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors")
+LTX_REPO = "Lightricks/LTX-2.5-Diffusers"
+# Etapa 1 (14/12): pastas do repositório que o LTX2Pipeline/LTX2ImageToVideoPipeline não carregam. transformer_full só
+# serve ao modo "alta" (baixado à parte quando precisa); prompt_enhancer é opcional e carregamos com prompt_enhancer=None
+# (o worker nunca liga a melhoria de prompt); upsamplers e diffusion_decoder não entram nesses pipelines.
+LTX_PASTAS_SEM_USO = {"transformer_full", "prompt_enhancer", "diffusion_decoder", "latent_upsampler", "temporal_latent_upsampler"}
+EXT_PESO = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
+INTERVALO_SINAL_S = 90  # progresso durante downloads (o vigia da fábrica olha 5 e 15 min)
 POD = os.environ.get("RUNPOD_POD_ID", "")
 CUSTO_HORA = float(os.environ.get("CUSTO_HORA", "0") or 0)
 OCIOSA_MIN = float(os.environ.get("GPU_OCIOSA_MIN", "10"))
@@ -44,6 +52,91 @@ def vigia_trava():
 DESTILADO = dict(guidance_scale=1.0, stg_scale=0.0, modality_scale=1.0, guidance_rescale=0.0,
                  audio_guidance_scale=1.0, audio_stg_scale=0.0, audio_modality_scale=1.0, audio_guidance_rescale=0.0)
 estado = {"estado": "ligando", "gpu": ""}
+
+
+def escolher_pesos(arquivos, indices, sem_uso=LTX_PASTAS_SEM_USO):
+    """Regra pura: quais arquivos do repositório baixar. `indices` = {pasta: {partes citadas no *.index.json}}.
+    Pula pastas sem uso e pesos soltos na raiz (a LoRA destilada, que o worker não usa). Numa pasta com índice, baixa só
+    as partes que o índice cita: o repositório traz o transformer em 4 e em 8 partes (38 GB cada) e o connectors inteiro
+    e em 2 partes; o diffusers, quando há índice, carrega só as partes do índice."""
+    escolhidos = []
+    for a in arquivos:
+        pasta, _, nome = a.rpartition("/")
+        if a.split("/")[0] in sem_uso and "/" in a:
+            continue
+        if not a.endswith(EXT_PESO):
+            escolhidos.append(a)
+        elif pasta and (pasta not in indices or nome in indices[pasta]):
+            escolhidos.append(a)
+    return escolhidos
+
+
+def pasta_gb(caminho):
+    total = 0
+    for raiz, _, nomes in os.walk(caminho):
+        for n in nomes:
+            try:
+                total += os.path.getsize(os.path.join(raiz, n))
+            except OSError:
+                pass
+    return total / 1e9
+
+
+class SinalDownload:
+    """Durante um download grande: marca 'baixando' (a trava local não dispara) e, com job, manda progresso
+    'gerando na ...' a cada 90 s. Sem isso o vigia da fábrica (15 min sem 'gerando na' / 5 min sem evento do job)
+    reabriria o job e religaria a GPU enquanto os pesos ainda descem."""
+
+    def __init__(self, job_id, rotulo, pasta):
+        self.job_id, self.rotulo, self.pasta = job_id, rotulo, pasta
+        self.parar = threading.Event()
+
+    def __enter__(self):
+        ultimo_progresso["baixando"] = True
+        if self.job_id:
+            progresso(self.job_id, f"gerando na {estado['gpu']} (baixando {self.rotulo})")
+        threading.Thread(target=self._laco, daemon=True).start()
+        return self
+
+    def _laco(self):
+        while not self.parar.wait(INTERVALO_SINAL_S):
+            msg = f"gerando na {estado['gpu']} (baixando {self.rotulo}: {pasta_gb(self.pasta):.0f} GB)"
+            if self.job_id:
+                progresso(self.job_id, msg)
+            else:
+                print(f"[servidor] {msg}", flush=True)
+
+    def __exit__(self, *_):
+        self.parar.set()
+        ultimo_progresso["baixando"] = False
+        marcar(f"{self.rotulo} baixado")
+        return False
+
+
+def baixar_ltx(job_id=None):
+    """Baixa só os pesos do LTX que o worker usa (~70 GB em vez de ~136 GB), na 1ª vez que um job pede o LTX."""
+    if os.path.isfile(os.path.join(MODELO, ".ok")):
+        return
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+    tok = os.environ.get("HF_TOKEN") or None
+    t = time.time()
+    with SinalDownload(job_id, "os pesos do LTX", MODELO):
+        try:
+            arquivos = HfApi(token=tok).list_repo_files(LTX_REPO)
+            indices = {}
+            for a in arquivos:
+                if a.endswith(".index.json") and a.split("/")[0] not in LTX_PASTAS_SEM_USO:
+                    with open(hf_hub_download(LTX_REPO, a, local_dir=MODELO, token=tok)) as f:
+                        indices[a.rpartition("/")[0]] = set(json.load(f).get("weight_map", {}).values())
+            escolha = escolher_pesos(arquivos, indices)
+            print(f"[servidor] LTX: baixando {len(escolha)} de {len(arquivos)} arquivos", flush=True)
+            snapshot_download(LTX_REPO, local_dir=MODELO, token=tok, allow_patterns=escolha)
+        except Exception as e:  # noqa
+            # rede de segurança: se a seleção falhar, baixa como antes (mais lento, mas funciona)
+            print(f"[servidor] seleção de pesos do LTX falhou ({str(e)[:200]}): baixando como antes", flush=True)
+            snapshot_download(LTX_REPO, local_dir=MODELO, token=tok, ignore_patterns=["transformer_full/*"])
+    open(os.path.join(MODELO, ".ok"), "w").write("ok")
+    print(f"[servidor] pesos do LTX prontos em {time.time() - t:.0f} s ({pasta_gb(MODELO):.0f} GB)", flush=True)
 
 
 def api(caminho, corpo, timeout=60):
@@ -120,7 +213,7 @@ class Motor:
         self.pipe, self.tipo, self.modo, self.lightning = None, None, "bf16", False
         self.vram = torch.cuda.get_device_properties(0).total_memory / 2**30
 
-    def carregar(self, tipo):
+    def carregar(self, tipo, job_id=None):
         if self.tipo == tipo:
             return
         if self.pipe is not None:
@@ -128,13 +221,15 @@ class Motor:
             self.pipe, self.tipo = None, None
             torch.cuda.empty_cache()
         if tipo == "qwen":
-            return self.carregar_qwen()
+            return self.carregar_qwen(job_id)
+        baixar_ltx(job_id)
         from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
         cls = LTX2ImageToVideoPipeline if tipo.startswith("i2v") else LTX2Pipeline
+        # prompt_enhancer=None: componente opcional que o worker não usa (não é baixado; 10 GB a menos na memória)
         try:
-            self.pipe = cls.from_pretrained(MODELO, dtype=torch.bfloat16)
+            self.pipe = cls.from_pretrained(MODELO, dtype=torch.bfloat16, prompt_enhancer=None)
         except TypeError:
-            self.pipe = cls.from_pretrained(MODELO, torch_dtype=torch.bfloat16)
+            self.pipe = cls.from_pretrained(MODELO, torch_dtype=torch.bfloat16, prompt_enhancer=None)
         self.modo = "bf16"
         if tipo.endswith("_alta"):
             # Qualidade alta: troca o transformer destilado (padrão do repositório) pelo completo (transformer_full),
@@ -143,13 +238,9 @@ class Motor:
             if not os.path.isfile(os.path.join(completo, ".ok")):
                 from huggingface_hub import snapshot_download
                 t = time.time()
-                ultimo_progresso["baixando"] = True
-                try:
-                    snapshot_download("Lightricks/LTX-2.5-Diffusers", local_dir=MODELO, allow_patterns=["transformer_full/*"],
+                with SinalDownload(job_id, "o transformer completo do LTX", completo):
+                    snapshot_download(LTX_REPO, local_dir=MODELO, allow_patterns=["transformer_full/*"],
                                       token=os.environ.get("HF_TOKEN") or None)
-                finally:
-                    ultimo_progresso["baixando"] = False
-                    marcar("transformer_full baixado")
                 open(os.path.join(completo, ".ok"), "w").write("ok")
                 print(f"[servidor] transformer_full baixado em {time.time() - t:.0f} s", flush=True)
             tcls = type(self.pipe.transformer)
@@ -186,17 +277,13 @@ class Motor:
                 torch.cuda.empty_cache()
         self.pipe.enable_model_cpu_offload()
 
-    def carregar_qwen(self):
+    def carregar_qwen(self, job_id=None):
         from diffusers import QwenImageEditPlusPipeline
         if not os.path.isfile(os.path.join(QWEN_DIR, ".ok")):
             from huggingface_hub import snapshot_download
             t = time.time()
-            ultimo_progresso["baixando"] = True
-            try:
+            with SinalDownload(job_id, "os pesos do Qwen", QWEN_DIR):
                 snapshot_download(QWEN_REPO, local_dir=QWEN_DIR, token=os.environ.get("HF_TOKEN") or None)
-            finally:
-                ultimo_progresso["baixando"] = False
-                marcar("Qwen baixado")
             open(os.path.join(QWEN_DIR, ".ok"), "w").write("ok")
             print(f"[servidor] pesos do Qwen baixados em {time.time() - t:.0f} s", flush=True)
         self.pipe = QwenImageEditPlusPipeline.from_pretrained(QWEN_DIR, torch_dtype=torch.bfloat16)
@@ -242,13 +329,13 @@ def carregar_motor(motor, base, alta, job):
         try:
             if motor.tipo != base + "_alta":
                 progresso(job["id"], f"gerando na {estado['gpu']} (qualidade alta: carregando o transformer completo do LTX)")
-            motor.carregar(base + "_alta")
+            motor.carregar(base + "_alta", job["id"])
             return True
         except Exception as erro:  # noqa
             progresso(job["id"], f"qualidade alta indisponível ({str(erro)[:200]}): gerando no modo rápido")
             motor.pipe, motor.tipo = None, None
             torch.cuda.empty_cache()
-    motor.carregar(base)
+    motor.carregar(base, job["id"])
     return False
 
 
@@ -544,7 +631,7 @@ def gerar_imagem(motor, job):
         largura, altura = altura, largura  # pedido 9:16 nunca gera imagem deitada (e vice-versa)
     largura, altura = max(256, largura // 16 * 16), max(256, altura // 16 * 16)
     seed = int(e.get("seed") or 42)
-    motor.carregar("qwen")
+    motor.carregar("qwen", job["id"])
     passos = int(e.get("passos") or (8 if motor.lightning else 40))
     rapido = motor.lightning
     refs = [baixar_imagem(u) for u in (e.get("referencias_url") or [])][:3]
@@ -599,12 +686,12 @@ def main():
     threading.Thread(target=batimento, daemon=True).start()
     threading.Thread(target=vigia_trava, daemon=True).start()
     motor = Motor()
-    t0 = time.time()
-    motor.carregar("i2v")
+    # Etapa 1 (14/12): nada é baixado nem carregado ao ligar. O 1º job da fila decide o modelo (LTX ou Qwen);
+    # uma sessão só de imagens não baixa o LTX, e uma só de clipes não baixa o Qwen.
     estado["estado"] = "ligada"
-    marcar("LTX carregado")
+    marcar("pronta para a fila")
     sinal()
-    print(f"[servidor] LTX carregado em {time.time() - t0:.0f} s na {estado['gpu']} ({motor.modo})", flush=True)
+    print(f"[servidor] pronta na {estado['gpu']}: o modelo carrega quando o 1º job pedir", flush=True)
 
     # ffmpeg + upload + concluir rodam aqui, enquanto a GPU já gera o próximo job
     fundo = ThreadPoolExecutor(max_workers=1)
@@ -629,9 +716,14 @@ def main():
             pendentes = [f for f in pendentes if not f.done()]
         # Primeiro pede o tipo do modelo que já está carregado (evita trocar LTX<->Qwen a cada job, que custa
         # minutos de GPU); só quando acabar esse tipo pede o outro.
-        atual = "imagem_gpu" if motor.tipo == "qwen" else "clipe"
+        if motor.tipo == "qwen":
+            ordem = (["imagem_gpu"], ["clipe", "imagem_gpu"])
+        elif motor.tipo:
+            ordem = (["clipe"], ["clipe", "imagem_gpu"])
+        else:  # nada carregado ainda: a ordem da fila (fabrica_geracao_pegar) decide
+            ordem = (["clipe", "imagem_gpu"],)
         job = None
-        for tipos in ([atual], ["clipe", "imagem_gpu"]):
+        for tipos in ordem:
             try:
                 r = api("jobs/pegar", {"tipos": tipos, "gpu": estado["gpu"], "pod_id": POD})
             except Exception as e:  # noqa
