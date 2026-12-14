@@ -1,0 +1,17 @@
+name: Teste instalação do WanGP (sem GPU)
+on:
+  push:
+    branches: [etapa1-gpu]
+    paths: [ltx/servidor_gpu.py, .github/workflows/teste-wangp.yml, ferramentas/teste_wangp_instalar.py]
+jobs:
+  instalar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Liberar disco
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; df -h / | tail -1
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Instalar como o pod (H3Video.instalar) e importar o H3 do WanGP
+        run: python ferramentas/teste_wangp_instalar.py

@@ -27,6 +27,7 @@ RAIZ = os.path.dirname(MODELO.rstrip("/")) or "/root/work"
 COMFY_VERSAO = "v0.48.0"
 WANGP_COMMIT = "55ec6a3"
 TORCH_CU126 = "https://download.pytorch.org/whl/cu126"
+TORCH_CU128 = "https://download.pytorch.org/whl/cu128"
 INTERVALO_SINAL_S = 90  # progresso durante downloads (o vigia da fábrica olha 5 e 15 min)
 POD = os.environ.get("RUNPOD_POD_ID", "")
 CUSTO_HORA = float(os.environ.get("CUSTO_HORA", "0") or 0)
@@ -473,8 +474,15 @@ class H3Video:
             rodar([sys.executable, "-m", "venv", self.venv])
             pip = os.path.join(self.venv, "bin", "pip")
             rodar([pip, "install", "-q", "-U", "pip"])
-            rodar([pip, "install", "-q", "torch==2.7.1", "torchvision==0.22.1", "torchaudio==2.7.1", "--index-url", TORCH_CU126])
+            # PyTorch 2.10 (versão da instalação do WanGP), build CUDA 12.8; depois os requisitos do WanGP.
+            # Prova de 14/12: torchaudio 2.7.1 ficou com torch mais novo trazido pelos requisitos e o H3 não abriu
+            # (_torchaudio_sox.so). Por isso, no fim, torch, torchvision e torchaudio são alinhados na mesma versão.
+            rodar([pip, "install", "-q", "torch==2.10.0", "torchvision==0.25.0", "torchaudio==2.10.0", "--index-url", TORCH_CU128])
             rodar([pip, "install", "-q", "--ignore-installed", "PyJWT", "-r", "requirements.txt"], cwd=self.dir)
+            py = os.path.join(self.venv, "bin", "python")
+            versao = rodar([py, "-c", "import torch; print(torch.__version__.split('+')[0])"]).strip()
+            rodar([pip, "install", "-q", f"torch=={versao}", "torchvision", "torchaudio", "--index-url", TORCH_CU128])
+            rodar([py, "-c", "import torch, torchaudio, torchvision, torchaudio.functional; print(torch.__version__, torchaudio.__version__)"])
         open(os.path.join(self.venv, ".ok"), "w").write("ok")
         return time.time() - t
 
