@@ -284,7 +284,16 @@ def garantir_espaco(gb, manter=()):
     candidatos = [MODELO, QWEN_DIR, os.path.join(RAIZ, "Wan2GP", "ckpts")]
     candidatos += glob.glob(os.path.join(RAIZ, "ComfyUI", "models", "*", "*.safetensors"))
     manter = [os.path.abspath(m) for m in manter]
-    for c in sorted(candidatos, key=lambda x: -pasta_gb(x) if os.path.isdir(x) else -os.path.getsize(x)):
+    # Só o que existe: um modelo nunca baixado neste pod (ex.: a pasta do Qwen Edit) não tem tamanho.
+    candidatos = [c for c in candidatos if os.path.lexists(c)]
+
+    def tamanho(x):
+        try:
+            return pasta_gb(x) if os.path.isdir(x) else os.path.getsize(x) / 1e9
+        except OSError:
+            return 0
+
+    for c in sorted(candidatos, key=lambda x: -tamanho(x)):
         if espaco_livre_gb() >= gb + 15:
             break
         if not os.path.exists(c) or any(os.path.abspath(c) == m or os.path.abspath(c).startswith(m + os.sep) for m in manter):

@@ -178,5 +178,27 @@ S.gerar_clipe(mot2, {"id": "j2", "entrada": base})
 confere(capturado.get("prompt", "").endswith("Comedic soap-opera tone, quiet room ambience, no music.") and (capturado.get("width"), capturado.get("height")) == (768, 1344),
         "LTX sem prompt_exato: igual a antes (mesmo acréscimo e mesmo tamanho)")
 
-print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
+# 9) garantir_espaco com disco cheio e modelos que nunca foram baixados neste pod (falha da bateria de 14/12)
+import tempfile  # noqa: E402
+raiz = tempfile.mkdtemp()
+grande = os.path.join(raiz, "grande.safetensors")
+open(grande, "wb").write(b"x" * 1000)
+os.makedirs(os.path.join(raiz, "ComfyUI", "models", "unet"), exist_ok=True)
+os.rename(grande, os.path.join(raiz, "ComfyUI", "models", "unet", "grande.safetensors"))
+livre = [5.0]
+S.RAIZ, S.MODELO, S.QWEN_DIR = raiz, os.path.join(raiz, "ltx-nao-existe"), os.path.join(raiz, "qwen-nao-existe")
+S.espaco_livre_gb = lambda: livre[0]
+apagados = []
+_rm = os.remove
+os.remove = lambda c: (apagados.append(c), _rm(c), livre.__setitem__(0, 500.0))
+try:
+    S.garantir_espaco(50)
+    confere(len(apagados) == 1 and apagados[0].endswith("grande.safetensors"),
+            "garantir_espaco ignora pastas que não existem e libera o que existe")
+except Exception as e:  # noqa: BLE001
+    confere(False, f"garantir_espaco quebrou com pasta inexistente: {e!r}")
+finally:
+    os.remove = _rm
+
+print("\n" +("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)
