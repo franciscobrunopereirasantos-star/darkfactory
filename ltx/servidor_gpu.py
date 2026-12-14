@@ -478,10 +478,13 @@ class H3Video:
             # Prova de 14/12: torchaudio 2.7.1 ficou com torch mais novo trazido pelos requisitos e o H3 não abriu
             # (_torchaudio_sox.so). Por isso, no fim, torch, torchvision e torchaudio são alinhados na mesma versão.
             rodar([pip, "install", "-q", "torch==2.10.0", "torchvision==0.25.0", "torchaudio==2.10.0", "--index-url", TORCH_CU128])
-            rodar([pip, "install", "-q", "--ignore-installed", "PyJWT", "-r", "requirements.txt"], cwd=self.dir)
+            # trava torch/torchvision/torchaudio nessa versão enquanto instala os requisitos (sem a trava, algum
+            # requisito puxava o torch mais novo do PyPI e o torchaudio ficava incompatível)
+            trava = os.path.join(self.venv, "trava-torch.txt")
+            open(trava, "w").write("torch==2.10.0+cu128\ntorchvision==0.25.0+cu128\ntorchaudio==2.10.0+cu128\n")
+            rodar([pip, "install", "-q", "--ignore-installed", "PyJWT", "-r", "requirements.txt", "-c", trava,
+                   "--extra-index-url", TORCH_CU128], cwd=self.dir)
             py = os.path.join(self.venv, "bin", "python")
-            versao = rodar([py, "-c", "import torch; print(torch.__version__.split('+')[0])"]).strip()
-            rodar([pip, "install", "-q", f"torch=={versao}", "torchvision", "torchaudio", "--index-url", TORCH_CU128])
             rodar([py, "-c", "import torch, torchaudio, torchvision, torchaudio.functional; print(torch.__version__, torchaudio.__version__)"])
         open(os.path.join(self.venv, ".ok"), "w").write("ok")
         return time.time() - t
