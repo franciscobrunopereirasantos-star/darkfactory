@@ -427,6 +427,7 @@ class Comfy:
             self.http("/interrupt", {})
             raise RuntimeError("ComfyUI passou de 15 minutos")
         gpu_s = time.time() - t1
+        pico_gb = round(memoria.pico, 1) if memoria else None  # lido agora: o próximo job zera o contador
         motor.tipo = f"comfy:{modelo}"
         tempos["gerar_s" if not primeira else "carregar_e_gerar_s"] = round(gpu_s, 1)
         bruta = Image.open(io.BytesIO(arq)).convert("RGB")
@@ -445,7 +446,7 @@ class Comfy:
             os.remove(caminho)
             return {"url": url, "largura": img.width, "altura": img.height, "modelo": modelo, "passos": receitas.PASSOS[nome],
                     "seed": seed, "tamanho_gerado": list(bruta.size), "prompt_enviado": texto, "tempos": tempos,
-                    "memoria_max_gb": round(memoria.pico, 1) if memoria else None, "comfyui": COMFY_VERSAO}
+                    "memoria_max_gb": pico_gb, "comfyui": COMFY_VERSAO}
 
         return finalizar, gpu_s
 
@@ -546,6 +547,7 @@ class H3Video:
         if not r.get("ok"):
             raise RuntimeError(r.get("erro") or "H3 falhou")
         gpu_s = time.time() - t1
+        pico_gb = round(memoria.pico, 1) if memoria else None
         motor.tipo = "h3"
         tempos["carregar_e_gerar_s" if primeira else "gerar_s"] = round(gpu_s, 1)
         tempos["ate_passo1_s"] = r.get("ate_passo1_s")
@@ -565,7 +567,7 @@ class H3Video:
                     pass
             return {"url": url, "duracao_s": float(dur), "largura": w, "altura": h, "modelo": r.get("modelo"), "motor": "h3-gpu",
                     "passos": r.get("passos"), "seed": seed, "resolucao": f"{w}x{h}", "prompt_enviado": prompt, "tem_audio": True,
-                    "tempos": tempos, "memoria_max_gb": round(memoria.pico, 1) if memoria else None, "wangp": WANGP_COMMIT}
+                    "tempos": tempos, "memoria_max_gb": pico_gb, "wangp": WANGP_COMMIT}
 
         return finalizar, gpu_s
 
@@ -942,6 +944,7 @@ def gerar_clipe(motor, job):
     alta = kwargs.pop("_alta_final", alta)
     gpu_s = time.time() - t1
     passos_usados = kwargs.get("num_inference_steps") or len(DISTILLED_SIGMA_VALUES)
+    pico_gb = round(memoria.pico, 1) if memoria else None
     quadros_np = video[0]
     audio_np = audio_ltx[0].float().cpu() if (nativa and audio_ltx is not None) else None
     taxa_audio = getattr(getattr(motor.pipe, "vocoder", None), "config", None)
@@ -980,7 +983,7 @@ def gerar_clipe(motor, job):
                 # registro (bateria 14/12): o que foi enviado ao modelo e quanto levou
                 "motor": "ltx-gpu", "modelo": LTX_REPO, "passos": passos_usados, "resolucao": f"{w}x{h}",
                 "prompt_enviado": prompt, "tempos": {"baixar_e_carregar_s": round(carga_s, 1), "gerar_s": round(gpu_s, 1)},
-                "memoria_max_gb": round(memoria.pico, 1) if memoria else None}
+                "memoria_max_gb": pico_gb}
 
     return finalizar, gpu_s
 
