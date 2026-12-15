@@ -31,4 +31,6 @@ jobs:
           # modo avulso: a fábrica pode pedir desligamento mais cedo (client_payload.ocioso_min); vazio = padrão 10 min
           GPU_OCIOSA_MIN_PEDIDO: ${{ github.event.client_payload.ocioso_min }}
           GPU_MODO: ${{ github.event.client_payload.modo }}
+          # código que o pod baixa: o branch deste disparo (repository_dispatch roda sempre no main)
+          DF_RAMO: ${{ github.ref_name }}
         run: node src/gpu.mjs

@@ -43,21 +43,12 @@ fi
 aviso "ambiente" "Python pronto ($(python -c 'import torch;print(torch.__version__)'))"
 
 export HF_HUB_ENABLE_HF_TRANSFER=1
-if [ ! -f $BASE/ltx/.ok ]; then
-  aviso "baixando" "Baixando os pesos do LTX-2.5 $([ $BASE = /workspace ] && echo "para o volume (só na 1ª vez)" || echo "(sem volume)")"
-  python - <<'PY'
-import os
-from huggingface_hub import snapshot_download
-base = "/workspace" if os.path.isdir("/workspace/venv") else "/root/work"
-snapshot_download("Lightricks/LTX-2.5-Diffusers", local_dir=f"{base}/ltx", token=os.environ.get("HF_TOKEN") or None,
-                  ignore_patterns=["transformer_full/*"])
-open(f"{base}/ltx/.ok", "w").write("ok")
-PY
-fi
-[ -f $BASE/ltx/.ok ] || { aviso "erro" "pesos do LTX não baixaram"; exit 1; }
-aviso "pesos" "Pesos prontos; disco livre: $(df -h /root | tail -1 | awk '{print $4}')"
+# Etapa 1 (14/12): os pesos não são mais baixados aqui. O servidor_gpu.py baixa só o modelo que o 1º job pedir
+# (LTX ~70 GB em vez de ~136 GB; Qwen só com job de imagem).
+aviso "pesos" "Pesos sob demanda; disco livre: $(df -h /root | tail -1 | awk '{print $4}')"
 
-curl -sL "https://raw.githubusercontent.com/franciscobrunopereirasantos-star/darkfactory/main/ltx/servidor_gpu.py" -o $BASE/servidor_gpu.py
+RAW="https://raw.githubusercontent.com/franciscobrunopereirasantos-star/darkfactory/${DF_RAMO:-main}/ltx"
+for f in servidor_gpu.py receitas_imagem.py h3_servico.py; do curl -sfL "$RAW/$f" -o $BASE/$f || { aviso "erro" "não baixou $f"; exit 1; }; done
 LTX_DIR=$BASE/ltx timeout 5h python -u $BASE/servidor_gpu.py > /root/servidor.log 2>&1
 CODIGO=$?
 if [ $CODIGO -ne 0 ]; then

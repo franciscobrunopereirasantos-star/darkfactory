@@ -1,0 +1,19 @@
+name: Hugging Face — listar pesos (só leitura)
+on:
+  push:
+    branches: [etapa1-gpu]
+    paths: [ferramentas/hf_listar.py, .github/workflows/hf-listar.yml]
+  workflow_dispatch:
+    inputs:
+      repo:
+        default: "Lightricks/LTX-2.5-Diffusers"
+jobs:
+  listar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q huggingface_hub
+      - env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python ferramentas/hf_listar.py "${{ inputs.repo || 'Lightricks/LTX-2.5-Diffusers' }}"
