@@ -200,5 +200,86 @@ except Exception as e:  # noqa: BLE001
 finally:
     os.remove = _rm
 
+# 10) Conferência de fala do H3 (bateria 14/12: "madandro", "mulheres", "É." inventado)
+confere(S.comparar_fala("Minha reputação de malandro acaba hoje, mulher!", "minha reputacao de malandro acaba hoje mulher") == [],
+        "fala igual (sem acento, maiúscula e pontuação) passa")
+confere(S.comparar_fala("Minha reputação de malandro acaba hoje, mulher!", "Minha reputação de madandro acaba hoje, mulheres!")
+        == ['trocou "malandro" por "madandro"', 'trocou "mulher" por "mulheres"'], "palavra trocada é apontada")
+confere(S.comparar_fala("Bianca, não conta o que tem aqui!", "É. Bianca, não conta o que tem aqui!") == ['inventou "e"'],
+        "palavra inventada antes da fala é apontada")
+confere(S.comparar_fala("Não fecha a padaria", "") == ['faltou "nao fecha a padaria"'], "clipe mudo: fala inteira faltando")
+
+# 11) Clipe H3 com fala: gera, confere, refaz 1 vez com semente + 1 e anota no job
+try:
+    import imageio_ffmpeg  # noqa: E402  (no pod vem com o worker)
+except ImportError:
+    imageio_ffmpeg = sys.modules["imageio_ffmpeg"] = types.ModuleType("imageio_ffmpeg")
+if not hasattr(imageio_ffmpeg, "get_ffmpeg_exe"):
+    imageio_ffmpeg.get_ffmpeg_exe = lambda: "ffmpeg"
+
+
+def rodar_h3(ouvidos, fala="Minha reputação de malandro acaba hoje, mulher!", falha_2=False):
+    h = S.H3Video()
+    pedidos, eventos = [], []
+    h.instalar = lambda job_id: 0.0
+    h.ligar = lambda: None
+
+    def pedir(job, p):
+        pedidos.append(p)
+        if p.get("cmd") == "transcrever":
+            raise AssertionError("transcrição deve passar por _transcrever")
+        if falha_2 and len(pedidos) == 2:
+            return {"ok": False, "erro": "sem memória"}
+        return {"ok": True, "arquivo": f"/tmp/h3-{p['seed']}.mp4", "passos": 6, "modelo": "minimax_h3_fl2va_hyperflow"}
+    fila_ouvidos = list(ouvidos)
+    h._pedir = pedir
+    h._transcrever = lambda job, video: fila_ouvidos.pop(0)
+    mot = types.SimpleNamespace(tipo="h3", preparar=lambda alvo: None)
+    antes = (S.baixar_imagem, S.ajustar_tamanho, S.progresso, S.enviar, S.subprocess.run)
+    S.baixar_imagem = lambda url: None
+    S.ajustar_tamanho = lambda img, w, h_: types.SimpleNamespace(save=lambda p: None)
+    S.progresso = lambda job_id, msg, dados=None: eventos.append(msg)
+    S.enviar = lambda job_id, arq, nome, tipo="video/mp4": "https://x/clipe.mp4"
+    S.subprocess.run = lambda *a, **k: None
+    try:
+        fin, _ = h.gerar_clipe(mot, {"id": "j1", "entrada": {"imagem_url": "u", "seed": 2003, "fala_texto": fala, "prompt_exato": "P"}})
+        return fin(), [p.get("seed") for p in pedidos], eventos
+    finally:
+        S.baixar_imagem, S.ajustar_tamanho, S.progresso, S.enviar, S.subprocess.run = antes
+
+
+res, seeds, ev = rodar_h3(["Minha reputação de madandro acaba hoje, mulheres!", "Minha reputação de malandro acaba hoje, mulher!"])
+confere(seeds == [2003, 2004] and res["seed"] == 2004 and res["fala"]["conferida"] is True and res["fala"]["refeito"] is True
+        and res["fala"]["seed_original"] == 2003, "fala trocada: refaz 1 vez com semente + 1 e entrega a versão certa")
+confere(any("refazendo 1 vez" in m for m in ev), "o refazer fica anotado nos eventos do job")
+res, seeds, _ = rodar_h3(["Minha reputação de madandro acaba hoje, mulher!", "É. Minha reputação de madandro acaba hoje, mulheres!"])
+confere(seeds == [2003, 2004] and res["seed"] == 2003 and res["fala"]["conferida"] is False and res["fala"]["tentativa_2"]["seed"] == 2004,
+        "2ª tentativa pior: entrega a 1ª, marca fala não conferida e não tenta uma 3ª vez")
+res, seeds, _ = rodar_h3(["Minha reputação de malandro acaba hoje, mulher!"])
+confere(seeds == [2003] and res["fala"]["conferida"] is True and res["fala"]["refeito"] is False, "fala certa de primeira: não refaz")
+res, seeds, _ = rodar_h3([None])
+confere(seeds == [2003] and res["fala"]["conferida"] is None, "transcrição indisponível: entrega sem refazer e anota")
+res, seeds, _ = rodar_h3([], fala="")
+confere(seeds == [2003] and "fala" not in res, "clipe sem fala: não confere")
+res, seeds, _ = rodar_h3(["Minha reputação de madandro acaba hoje, mulher!"], falha_2=True)
+confere(seeds == [2003, 2004] and res["seed"] == 2003 and res["fala"]["tentativa_2"].get("erro"), "refazer falhou: entrega a 1ª e anota o erro")
+
+# 12) h3_servico.py: comando de transcrição responde sem quebrar o laço (Whisper simulado)
+open(os.path.join(raiz, "transformers.py"), "w").write(
+    "def pipeline(*a, **k):\n    return lambda entrada, generate_kwargs=None: {'text': ' olá mundo '}\n")
+import wave  # noqa: E402
+wav = os.path.join(raiz, "f.wav")
+with wave.open(wav, "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\0\0" * 1600)
+cmds = json.dumps({"cmd": "transcrever", "wav": wav}) + "\n" + json.dumps(pedido) + "\n"
+env_t = dict(env, PYTHONPATH=raiz + os.pathsep + os.path.dirname(raiz))
+falso_torch = os.path.join(raiz, "torch.py")
+open(falso_torch, "w").write("float16 = 'f16'\n")
+r = subprocess.run([sys.executable, os.path.join(AQUI, "h3_servico.py")], input=cmds, capture_output=True, text=True, env=env_t, timeout=60)
+linhas = [json.loads(x[5:]) for x in r.stdout.splitlines() if x.startswith("##H3 ")]
+finais = [x for x in linhas if "progresso" not in x]
+confere(len(finais) == 3 and finais[1].get("texto") == "olá mundo" and finais[2].get("ok") and finais[2].get("passos") == 6,
+        "h3_servico transcreve a fala e continua atendendo")
+
 print("\n" +("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)

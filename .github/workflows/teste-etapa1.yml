@@ -1,7 +1,9 @@
 name: Teste etapas 1 e 2 da GPU (sem GPU)
 on:
   push:
-    branches: [etapa1-gpu]
+    branches: [main]
+    paths: [ltx/**, ferramentas/teste_*.py, .github/workflows/teste-etapa1.yml]
+  workflow_dispatch:
 jobs:
   teste:
     runs-on: ubuntu-latest

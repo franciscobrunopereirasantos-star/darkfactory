@@ -6,3 +6,6 @@ node_modules/
 
 # arquivos que vêm do PC para subir na Fábrica (subir.yml)
 !entrada/**
+
+__pycache__/
+*.pyc

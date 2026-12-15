@@ -555,23 +555,52 @@ class H3Video:
         progresso(job["id"], f"gerando na {estado['gpu']} (h3-gpu{', baixando/carregando o modelo' if primeira else ''})")
         t1 = time.time()
         pedido = {"prompt": prompt, "imagem": imagem, "seed": seed, "resolucao": f"{w}x{h}", "duracao_s": dur}
-        self.proc.stdin.write(json.dumps(pedido, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
         with (SinalDownload(job["id"], "os pesos do H3", ckpts) if primeira else _Nada()):
-            while True:
-                r = self.respostas.get(timeout=1800)
-                if "progresso" in r:
-                    progresso(job["id"], f"gerando na {estado['gpu']} (h3-gpu, {r['progresso']})")
-                    continue
-                break
+            r = self._pedir(job, pedido)
         if not r.get("ok"):
             raise RuntimeError(r.get("erro") or "H3 falhou")
-        gpu_s = time.time() - t1
-        pico_gb = round(memoria.pico, 1) if memoria else None
         motor.tipo = "h3"
-        tempos["carregar_e_gerar_s" if primeira else "gerar_s"] = round(gpu_s, 1)
+        tempos["carregar_e_gerar_s" if primeira else "gerar_s"] = round(time.time() - t1, 1)
         tempos["ate_passo1_s"] = r.get("ate_passo1_s")
         bruto = r["arquivo"]
+        # Bateria 14/12: o H3 trocou e inventou palavras na fala ("madandro", "É.", "Haha!"). Clipe com fala é conferido
+        # pelo Whisper na própria placa; palavra trocada, inventada ou faltando vira 1 refazer (semente + 1), como o plano B.
+        fala = None
+        fala_texto = str(e.get("fala_texto") or "").strip()
+        if fala_texto and e.get("conferir_fala", True) is not False:
+            t2 = time.time()
+            ouvido = self._transcrever(job, bruto)
+            fala = {"pedido": fala_texto, "ouvido": ouvido, "diferencas": comparar_fala(fala_texto, ouvido) if ouvido is not None else None,
+                    "conferida": None if ouvido is None else not comparar_fala(fala_texto, ouvido), "refeito": False, "seed_original": seed}
+            if fala["conferida"] is False:
+                progresso(job["id"], f"fala diferente do texto ({'; '.join(fala['diferencas'])[:300]}): refazendo 1 vez com semente {seed + 1}",
+                          {"fala": fala}, )
+                r2 = self._pedir(job, dict(pedido, seed=seed + 1))
+                if r2.get("ok"):
+                    ouvido2 = self._transcrever(job, r2["arquivo"])
+                    dif2 = comparar_fala(fala_texto, ouvido2) if ouvido2 is not None else None
+                    melhor = dif2 is not None and len(dif2) < len(fala["diferencas"])
+                    fala["refeito"] = True
+                    fala["tentativa_2"] = {"seed": seed + 1, "ouvido": ouvido2, "diferencas": dif2}
+                    if melhor:
+                        try:
+                            os.remove(bruto)
+                        except OSError:
+                            pass
+                        bruto, seed, r = r2["arquivo"], seed + 1, r2
+                        fala.update(ouvido=ouvido2, diferencas=dif2, conferida=not dif2)
+                    else:
+                        try:
+                            os.remove(r2["arquivo"])
+                        except OSError:
+                            pass
+                else:
+                    fala["refeito"] = True
+                    fala["tentativa_2"] = {"seed": seed + 1, "erro": str(r2.get("erro"))[:500]}
+                fala["usada_seed"] = seed
+            tempos["conferir_fala_s"] = round(time.time() - t2, 1)
+        gpu_s = time.time() - t1
+        pico_gb = round(memoria.pico, 1) if memoria else None
 
         def finalizar():
             final = f"/root/clipe-{job['id']}.mp4"
@@ -587,9 +616,41 @@ class H3Video:
                     pass
             return {"url": url, "duracao_s": float(dur), "largura": w, "altura": h, "modelo": r.get("modelo"), "motor": "h3-gpu",
                     "passos": r.get("passos"), "seed": seed, "resolucao": f"{w}x{h}", "prompt_enviado": prompt, "tem_audio": True,
-                    "tempos": tempos, "memoria_max_gb": pico_gb, "wangp": WANGP_COMMIT}
+                    "tempos": tempos, "memoria_max_gb": pico_gb, "wangp": WANGP_COMMIT, **({"fala": fala} if fala else {})}
 
         return finalizar, gpu_s
+
+    def _pedir(self, job, pedido):
+        """Manda um pedido ao h3_servico.py e espera a resposta final (repassa o progresso)."""
+        self.proc.stdin.write(json.dumps(pedido, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        while True:
+            r = self.respostas.get(timeout=1800)
+            if "progresso" in r:
+                progresso(job["id"], f"gerando na {estado['gpu']} (h3-gpu, {r['progresso']})")
+                continue
+            return r
+
+    def _transcrever(self, job, video):
+        """Texto falado no clipe, ou None se não deu para transcrever (a falha da conferência não derruba o clipe)."""
+        import imageio_ffmpeg
+        wav = f"/root/fala-h3-{job['id']}.wav"
+        try:
+            subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1",
+                            "-ar", "16000", "-c:a", "pcm_s16le", wav], check=True)
+            r = self._pedir(job, {"cmd": "transcrever", "wav": wav})
+            if not r.get("ok"):
+                progresso(job["id"], f"conferência de fala indisponível: {str(r.get('erro'))[:300]}")
+                return None
+            return r.get("texto") or ""
+        except Exception as ex:  # noqa
+            progresso(job["id"], f"conferência de fala indisponível: {type(ex).__name__}: {str(ex)[:300]}")
+            return None
+        finally:
+            try:
+                os.remove(wav)
+            except OSError:
+                pass
 
 
 class _Nada:
@@ -598,6 +659,30 @@ class _Nada:
 
     def __exit__(self, *_):
         return False
+
+
+def palavras_fala(texto):
+    """Palavras de uma fala para comparar: minúsculas, sem acento e sem pontuação."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(texto or "").lower())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    t = "".join(c if c.isalnum() else " " for c in t)
+    return t.split()
+
+
+def comparar_fala(pedido, ouvido):
+    """Diferenças entre a fala pedida e a transcrita: palavra trocada, inventada ou faltando. Lista vazia = igual."""
+    import difflib
+    a, b = palavras_fala(pedido), palavras_fala(ouvido)
+    dif = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "replace":
+            dif.append(f"trocou \"{' '.join(a[i1:i2])}\" por \"{' '.join(b[j1:j2])}\"")
+        elif op == "insert":
+            dif.append(f"inventou \"{' '.join(b[j1:j2])}\"")
+        elif op == "delete":
+            dif.append(f"faltou \"{' '.join(a[i1:i2])}\"")
+    return dif
 
 
 def prompt_h3(e):

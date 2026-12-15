@@ -15,6 +15,27 @@ def responder(d):
     sys.stdout.flush()
 
 
+ASR_MODELO = "openai/whisper-large-v3-turbo"
+_asr = None
+
+
+def transcrever(wav):
+    """Fala de um clipe (WAV 16 kHz mono, extraído pelo servidor) em português, com o Whisper na própria placa.
+    O modelo (~1,6 GB) é baixado e carregado no 1º uso e fica na memória enquanto este processo viver."""
+    global _asr
+    import wave
+    import numpy as np
+    import torch
+    from transformers import pipeline
+    if _asr is None:
+        _asr = pipeline("automatic-speech-recognition", model=ASR_MODELO, torch_dtype=torch.float16, device="cuda:0")
+    with wave.open(wav, "rb") as w:
+        sr = w.getframerate()
+        onda = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    r = _asr({"raw": onda, "sampling_rate": sr}, generate_kwargs={"language": "portuguese", "task": "transcribe"})
+    return str(r.get("text") or "").strip()
+
+
 def main():
     os.chdir(RAIZ)
     sys.path.insert(0, RAIZ)
@@ -27,6 +48,12 @@ def main():
             continue
         p = json.loads(linha)
         t = time.time()
+        if p.get("cmd") == "transcrever":
+            try:
+                responder({"ok": True, "texto": transcrever(p["wav"]), "segundos": round(time.time() - t, 1), "modelo": ASR_MODELO})
+            except Exception as e:  # noqa
+                responder({"ok": False, "erro": f"{type(e).__name__}: {e}"[:1500]})
+            continue
         passo1 = None
         try:
             d = sessao.get_default_settings(MODELO)
