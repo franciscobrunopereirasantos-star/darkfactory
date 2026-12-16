@@ -72,6 +72,7 @@ def cortar(modelo, item, pasta):
                                 condition_on_previous_text=False)
     ouvidas = [{"n": norm(w.word), "w": w.word.strip(), "s": w.start, "e": w.end} for s in segs for w in (s.words or []) if norm(w.word)]
     texto_ouvido = " ".join(w["w"] for w in ouvidas)
+    print("PALAVRAS|" + item["id"] + "|" + json.dumps([[w["w"], round(w["s"], 2), round(w["e"], 2)] for w in ouvidas], ensure_ascii=False), flush=True)
     jan = melhor_janela(palavras(item["texto"]), ouvidas)
     if not jan:
         return None, 0.0, texto_ouvido, dur
