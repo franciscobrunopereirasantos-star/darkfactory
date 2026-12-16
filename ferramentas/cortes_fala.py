@@ -65,7 +65,10 @@ def cortar(modelo, item, pasta):
     subprocess.run(["ffmpeg", "-nostdin", "-y", "-i", mp4, "-vn", "-ac", "1", "-ar", "16000", wav], capture_output=True, check=True)
     dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", wav],
                                capture_output=True, text=True).stdout.strip() or 0)
-    segs, _ = modelo.transcribe(wav, language="pt", word_timestamps=True, vad_filter=False, beam_size=5,
+    import numpy as np
+    bruto = subprocess.run(["ffmpeg", "-nostdin", "-i", wav, "-f", "s16le", "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
+    audio = np.frombuffer(bruto, np.int16).astype(np.float32) / 32768.0
+    segs, _ = modelo.transcribe(audio, language="pt", word_timestamps=True, vad_filter=False, beam_size=5,
                                 initial_prompt=item["texto"])
     ouvidas = [{"n": norm(w.word), "w": w.word.strip(), "s": w.start, "e": w.end} for s in segs for w in (s.words or []) if norm(w.word)]
     texto_ouvido = " ".join(w["w"] for w in ouvidas)
