@@ -104,6 +104,12 @@ export function calcularCorteClipe(real, c = {}) {
     aviso: fimPedido !== undefined && fimPedido > real + 0.001 ? `trecho pedido até ${fimPedido.toFixed(3)} s; clipe termina em ${real.toFixed(3)} s, sem alongamento` : null };
 }
 
+/** Clipe com voz nativa: corte seco (sem escurecer), para a fala que começa no 1º quadro ou termina no último não cair no escuro (F33, 16/12). Demais clipes mantêm o fade de 0,15 s. */
+export function fadeClipe(c) {
+  if (c.voz_nativa) return "";
+  return `fade=t=in:st=0:d=${FADE},fade=t=out:st=${(c.durCena - FADE).toFixed(3)}:d=${FADE},`;
+}
+
 // Clipe LTX + congelamento do último quadro com zoom lento quando a fala passa de 10 s.
 async function segmentoClipe(clipe, c, pasta, nome) {
   const saida = path.join(pasta, `${nome}.mp4`);
@@ -134,7 +140,7 @@ async function segmentoClipe(clipe, c, pasta, nome) {
   await ffmpeg([
     ...busca, "-i", clipe, "-t", c.durCena.toFixed(3),
     "-vf", `${c.corteAplicado ? limita + base + "," : base + "," + limita}` +
-      `fade=t=in:st=0:d=${FADE},fade=t=out:st=${(c.durCena - FADE).toFixed(3)}:d=${FADE},format=yuv420p`,
+      `${fadeClipe(c)}format=yuv420p`,
     "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", String(FPS), saida,
   ]);
   return saida;
