@@ -69,7 +69,7 @@ def cortar(modelo, item, pasta):
     bruto = subprocess.run(["ffmpeg", "-nostdin", "-i", wav, "-f", "s16le", "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
     audio = np.frombuffer(bruto, np.int16).astype(np.float32) / 32768.0
     segs, _ = modelo.transcribe(audio, language="pt", word_timestamps=True, vad_filter=False, beam_size=5,
-                                initial_prompt=item["texto"])
+                                condition_on_previous_text=False)
     ouvidas = [{"n": norm(w.word), "w": w.word.strip(), "s": w.start, "e": w.end} for s in segs for w in (s.words or []) if norm(w.word)]
     texto_ouvido = " ".join(w["w"] for w in ouvidas)
     jan = melhor_janela(palavras(item["texto"]), ouvidas)
