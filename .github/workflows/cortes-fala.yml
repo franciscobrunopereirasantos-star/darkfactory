@@ -1,0 +1,26 @@
+name: Cortes de fala (whisper)
+on:
+  workflow_dispatch:
+    inputs:
+      itens:
+        description: 'JSON: lista de {"id","url","texto"}'
+        required: true
+      modelo:
+        description: "modelo faster-whisper"
+        default: "medium"
+jobs:
+  cortar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependências
+        run: |
+          timeout 300 sudo apt-get update -qq || true
+          timeout 300 sudo apt-get install -y -qq ffmpeg > /dev/null
+          pip install -q faster-whisper==1.1.1
+      - name: Cortar
+        env:
+          ITENS: ${{ inputs.itens }}
+          WHISPER_MODELO: ${{ inputs.modelo }}
+        run: python3 ferramentas/cortes_fala.py "$ITENS"
