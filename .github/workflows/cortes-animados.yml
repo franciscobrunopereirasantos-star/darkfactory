@@ -9,7 +9,8 @@ on:
         description: "Teste simulado (sem a fábrica): URL pública de um vídeo curto; vazio = fila real"
         required: false
         default: ""
-  # schedule (rede de segurança 1x por hora) entra quando a C1+C2 forem publicadas; antes disso a rota não existe no site.
+  schedule:
+    - cron: "47 * * * *"       # rede de segurança: confere a fila 1x por hora
 
 concurrency:
   group: cortes-animados-worker
