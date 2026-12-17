@@ -6,6 +6,7 @@ Contrato igual ao do Vídeo animado (`video_animado/worker.py`), na rota `/api/p
 
 - `pegar` `{tipos}` → `{job}` com `entrada.video_url` (URL assinada do original).
 - `upload-url` `{job_id, nome}` → `{upload_url, path}` para `cortes-animados/<pedido>/prep/<nome>`.
+- `progresso` `{job_id}` → `{ok}`: sinal de vida a cada 3 min durante o job (a fábrica devolve à fila o job sem notícia há 10 min).
 - `concluir` `{job_id, status, resultado | erro, definitivo?, custo_usd: 0}`. `definitivo: true` = não tentar de novo (vídeo acima de 60 min, sem fala, sem vídeo).
 
 Jobs:

@@ -9,7 +9,7 @@
 # Uso: python cortes_animados/worker.py           (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
 #      CA_SIMULADO=<pasta> python ...              (teste local: jobs em <pasta>/jobs/*.json, saídas em <pasta>/saida)
 # Base: ferramentas do módulo no PC (cortar.py preparar). Nada de caminho local, chave ou custo aqui.
-import json, os, re, subprocess, sys, tempfile, time, traceback, urllib.request, wave
+import json, os, re, subprocess, sys, tempfile, threading, time, traceback, urllib.request, wave
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +71,8 @@ def api_simulada(acao, corpo):
         nome = corpo["nome"]
         return {"upload_url": "file://" + str(pasta / "saida" / f"{corpo['job_id']}-{nome}"),
                 "path": f"cortes-animados/PEDIDO/prep/{nome}"}
+    if acao == "progresso":
+        return {"ok": True}
     if acao == "concluir":
         (pasta / "saida" / (corpo["job_id"] + ".concluido.json")).write_text(json.dumps(corpo, ensure_ascii=False, indent=1), encoding="utf-8")
         return {"ok": True}
@@ -360,6 +362,15 @@ def job_transcricao(job, tmp):
 
 
 # ---------------------------------------------------------------- laço principal
+def sinal_de_vida(job_id, parar):
+    """A fábrica devolve à fila um job sem notícia há 10 min; avisa a cada 3 min que ainda está trabalhando."""
+    while not parar.wait(180):
+        try:
+            api("progresso", {"job_id": job_id})
+        except Exception as e:
+            log("sinal de vida falhou:", str(e)[:200])
+
+
 def main():
     inicio = time.time()
     feitos = 0
@@ -371,6 +382,8 @@ def main():
             break
         log("job", job["id"], job["tipo"])
         t0 = time.time()
+        parar = threading.Event()
+        threading.Thread(target=sinal_de_vida, args=(job["id"], parar), daemon=True).start()
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 res = job_preparar(job, tmp) if job["tipo"] == "cortes_preparar" else job_transcricao(job, tmp)
@@ -382,6 +395,8 @@ def main():
             except Exception as e:
                 traceback.print_exc()
                 api("concluir", {"job_id": job["id"], "status": "falhou", "erro": str(e)[:3900], "custo_usd": 0})
+            finally:
+                parar.set()
         feitos += 1
     log("fim:", feitos, "job(s)")
 
