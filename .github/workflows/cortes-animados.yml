@@ -1,0 +1,74 @@
+name: Cortes animados
+
+on:
+  repository_dispatch:
+    types: [cortes-animados]   # a fábrica acorda o worker quando entra preparar ou transcrição de um pedido
+  workflow_dispatch:
+    inputs:
+      teste_video_url:
+        description: "Teste simulado (sem a fábrica): URL pública de um vídeo curto; vazio = fila real"
+        required: false
+        default: ""
+  # schedule (rede de segurança 1x por hora) entra quando a C1+C2 forem publicadas; antes disso a rota não existe no site.
+
+concurrency:
+  group: cortes-animados-worker
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110       # um vídeo de 60 min leva ~30-40 min entre preparar e transcrever
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: cortes_animados/requirements.txt
+      - name: Instalar FFmpeg
+        timeout-minutes: 6
+        run: |
+          timeout 240 sudo apt-get update -qq || true
+          timeout 240 sudo apt-get install -y -qq ffmpeg > /dev/null || timeout 120 sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
+          ffmpeg -version | head -1
+      - name: Instalar dependências
+        run: pip install -q -r cortes_animados/requirements.txt
+      - name: Modelo de transcrição (cache)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: parakeet-tdt-0.6b-v3-int8
+      - name: Teste simulado
+        if: ${{ github.event.inputs.teste_video_url != '' }}
+        env:
+          URL: ${{ github.event.inputs.teste_video_url }}
+        run: |
+          mkdir -p /tmp/sim/jobs
+          python - <<'PY'
+          import json, os
+          u = os.environ["URL"]
+          for i, t in enumerate(["cortes_preparar", "transcricao_palavras"]):
+              json.dump({"id": f"teste-{i}", "tipo": t, "entrada": {"video_url": u}}, open(f"/tmp/sim/jobs/{i}.json", "w"))
+          PY
+          CA_SIMULADO=/tmp/sim python cortes_animados/worker.py
+          python - <<'PY'
+          import json, glob
+          for f in sorted(glob.glob("/tmp/sim/saida/*.concluido.json")):
+              j = json.load(open(f))
+              r = j.get("resultado") or {}
+              txt = r.pop("transcricao_texto", "")
+              print("RESULTADO", j["job_id"], j["status"], j.get("erro", ""), json.dumps(r, ensure_ascii=False)[:1500])
+              if txt:
+                  print("TRANSCRICAO_INICIO\n" + txt[:1500] + "\nTRANSCRICAO_FIM")
+          PY
+          ls -la /tmp/sim/saida
+      - name: Rodar a fila
+        if: ${{ github.event.inputs.teste_video_url == '' }}
+        env:
+          FABRICA_URL: ${{ secrets.FABRICA_URL }}
+          FABRICA_WORKER_TOKEN: ${{ secrets.FABRICA_WORKER_TOKEN }}
+          # prévia do Lovable (aceite antes de publicar): a fábrica manda client_payload.base; o worker só aceita a prévia deste projeto
+          FABRICA_URL_PEDIDA: ${{ github.event.client_payload.base }}
+          MAX_MINUTOS: "50"
+        run: python cortes_animados/worker.py

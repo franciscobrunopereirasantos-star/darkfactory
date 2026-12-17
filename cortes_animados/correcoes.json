@@ -1,0 +1,17 @@
+{
+ "_leia": "Termos que a transcrição costuma errar, valem para todo vídeo. Chave = o que saiu errado (uma ou mais palavras, sem acento de diferença de maiúscula); valor = como deve aparecer. Trocas que dependem do contexto vão no correcoes.json da pasta do vídeo.",
+ "info stiller": "infostealer",
+ "infostiller": "infostealer",
+ "info stealer": "infostealer",
+ "infosteira": "infostealer",
+ "clode": "Claude",
+ "geminh": "Gemini",
+ "chat gpt": "ChatGPT",
+ "antantropic": "Anthropic",
+ "antropic": "Anthropic",
+ "github": "GitHub",
+ "deepseek": "DeepSeek",
+ "deep seek": "DeepSeek",
+ "open ai": "OpenAI",
+ "nvídia": "Nvidia"
+}
