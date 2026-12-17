@@ -21,3 +21,17 @@ Jobs:
 Teste sem a fábrica: Actions → "Cortes animados" → Run workflow com `teste_video_url` (vídeo público curto).
 
 Modelo de rosto: `modelos/face_detection_yunet_2023mar.onnx` (OpenCV Zoo, licença MIT).
+
+
+## C4 — corte animado (Papel recortado)
+
+Job `cortes_montar_animado`: recebe o roteiro de cenas aprovado (formato de `regras-roteiro.md`: `modos`, `correcoes`,
+`destaques`, `cenas`) e monta o corte animado com `animar/montar.py` + `animar/kit.py` (ícones e bonecos em SVG),
+a pessoa recortada embaixo (ou num quadro) e a legenda palavra a palavra. O render é do HyperFrames
+(`npx hyperframes@0.10.23 render`, Chrome sem tela). Entrada: `ordem`, `roteiro`, `ini_real`, `fim_real`,
+`video_url`, `preparar_url`, `selos_url`, `palavras_corte_url`. Sobe `corte-NN-animado.mp4` e `.jpg`.
+O roteiro é escrito pela IA de texto no app; o robô só confere (ícones, tempos, modos) e monta.
+
+Também na C4: o fim do corte para na última palavra que termina até o ponto pedido (+0,25 s), e o
+`cortes_preparar` avisa quando o vídeo já tem legenda gravada (`legenda_queimada`); com `sem_legenda: true`
+no `cortes_cortar`, o corte sai sem a nossa legenda.

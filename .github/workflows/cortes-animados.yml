@@ -35,6 +35,12 @@ jobs:
           ffmpeg -version | head -1
       - name: Instalar dependências
         run: pip install -q -r cortes_animados/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: HyperFrames (render do corte animado, Chrome sem tela)
+        timeout-minutes: 8
+        run: npx --yes hyperframes@0.10.23 --version || true
       - name: Modelo de transcrição (cache)
         uses: actions/cache@v4
         with:
@@ -66,6 +72,26 @@ jobs:
           PY
           CA_SIMULADO=/tmp/sim python cortes_animados/worker.py
           python - <<'PY'
+          import json, os
+          # C4: roteiro de cenas sintético (sem fala) para conferir o render do animado no runner e medir o tempo
+          s = "/tmp/sim/saida/"
+          c = json.load(open(s + "teste-2.concluido.json"))["resultado"]
+          d = c["duracao_s"]; m = round(d / 2, 2)
+          rot = {"modos": [{"ini": 0, "fim": min(4, m), "modo": "animacao"}, {"ini": min(4, m), "fim": d, "modo": "dividida"}],
+                 "correcoes": [], "destaques": [],
+                 "cenas": [{"ini": 0, "fim": m, "etiqueta": {"texto": "TESTE DO ANIMADO"},
+                            "elementos": [{"tipo": "icone", "nome": "engrenagem", "x": 540, "y": 650, "tam": 320, "entra": 0.3, "rotulo": "SISTEMA"}]},
+                           {"ini": m, "fim": d, "etiqueta": {"texto": "SEGUNDA CENA", "cor": "vermelha"},
+                            "numero": {"t": m + .2, "valor": 15, "prefixo": "US$ ", "sufixo": " MIL", "tam": 160},
+                            "elementos": [{"tipo": "boneco", "estilo": {"pele": "media", "humor": "surpreso"}, "x": 300, "y": 700, "tam": 220, "entra": m + .5}]}]}
+          json.dump({"id": "teste-3", "tipo": "cortes_montar_animado", "entrada": {
+              "ordem": 1, "roteiro": rot, "ini_real": c["ini_real"], "fim_real": c["fim_real"],
+              "video_url": os.environ["URL"], "preparar_url": "file://" + s + "teste-0-preparar.json",
+              "selos_url": "file://" + s + "teste-0-selos.png", "palavras_corte_url": "file://" + s + "teste-2-corte-01-palavras.json"}},
+              open("/tmp/sim/jobs/3.json", "w"))
+          PY
+          CA_SIMULADO=/tmp/sim python cortes_animados/worker.py
+          python - <<'PY'
           import json, glob
           # só metadados: nada de transcrição nem texto da fala no log (repositório público)
           for f in sorted(glob.glob("/tmp/sim/saida/*.concluido.json")):
@@ -74,6 +100,7 @@ jobs:
               print("RESULTADO", j["job_id"], j["status"], (j.get("erro") or "")[:300], json.dumps(r)[:800])
           PY
           mkdir -p /tmp/quadros && cp /tmp/sim/saida/teste-2-corte-01.mp4 /tmp/quadros/ 2>/dev/null || true
+          ffmpeg -v error -i /tmp/sim/saida/teste-3-corte-01-animado.mp4 -vf "fps=1/4,scale=270:-2,tile=4x2" -frames:v 1 /tmp/quadros/folha-animado.jpg || true
           ffmpeg -v error -i /tmp/sim/saida/teste-2-corte-01.mp4 -vf "fps=1/4,scale=270:-2,tile=4x2" -frames:v 1 /tmp/quadros/folha.jpg || true
       - name: Guardar o corte do teste (1 dia)
         if: ${{ github.event.inputs.teste_video_url != '' }}

@@ -6,7 +6,10 @@
 #                         texto de tela nos 2,5 s iniciais, enquadramento por rosto, selos apagados; sobe corte-NN.mp4.
 #   transcricao_palavras  transcrição palavra a palavra (parakeet local, CPU) com início e fim de cada palavra;
 #                         sobe palavras.json e devolve o texto em linhas [mm:ss–mm:ss] para a escolha dos cortes.
-# A escolha dos cortes (Gemini) e a aprovação ficam no app. Animar é a fase C4.
+#   cortes_montar_animado (C4) monta o corte animado (Papel recortado) a partir do roteiro de cenas aprovado:
+#                         pessoa recortada, papel, legenda e curvas de movimento (animar/montar.py) e render
+#                         sem tela do HyperFrames; sobe corte-NN-animado.mp4.
+# A escolha dos cortes e o roteiro de cenas (IA de texto) e as aprovações ficam no app.
 #
 # Uso: python cortes_animados/worker.py           (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
 #      CA_SIMULADO=<pasta> python ...              (teste local: jobs em <pasta>/jobs/*.json, saídas em <pasta>/saida)
@@ -26,7 +29,9 @@ SIM = os.environ.get("CA_SIMULADO")
 AQUI = Path(__file__).resolve().parent
 MODELO_ROSTO = str(AQUI / "modelos" / "face_detection_yunet_2023mar.onnx")
 LIMITE_S = 3600  # 60 min
-TIPOS = ["cortes_preparar", "transcricao_palavras", "cortes_cortar"]
+TIPOS = ["cortes_preparar", "transcricao_palavras", "cortes_cortar", "cortes_montar_animado"]
+ANIMAR = AQUI / "animar"  # kit.py + montar.py (estilo Papel recortado) e o modelo do projeto HyperFrames
+HYPERFRAMES = "hyperframes@0.10.23"
 FONTES = AQUI / "fontes"
 FONTE = "Archivo Black"  # fonte livre (OFL) parecida com Arial Black, que não pode ir para o repositório
 LW, LH = 1080, 1920
@@ -243,6 +248,52 @@ def selos(video, png):
     return [[round(a / SW, 4), round(b / SH, 4), round(c / SW, 4), round(d / SH, 4)] for a, b, c, d in caixas]
 
 
+def legenda_queimada(video, W, H, dur):
+    """Legenda já gravada no vídeo (repost): linhas de texto que aparecem na mesma faixa em muitos quadros
+    e mudam de conteúdo (logo/título parado não conta). Devolve {"faixa": [y0, y1] em fração, "frac": ...} ou None."""
+    import cv2
+    LW_, LH_ = 320, max(2, int(round(320 * H / W / 2)) * 2)
+    fps = min(1.0, 240 / max(dur, 1))
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", video, "-an", "-sn", "-vf",
+                          f"fps={fps:.4f},scale={LW_}:{LH_},format=gray", "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
+    caixas, quadros = [], []
+    kx = cv2.getStructuringElement(cv2.MORPH_RECT, (max(9, LW_ // 18), 3))
+    while True:
+        b = p.stdout.read(LW_ * LH_)
+        if len(b) < LW_ * LH_:
+            break
+        f = np.frombuffer(b, np.uint8).reshape(LH_, LW_)
+        quadros.append(f)
+        gx = cv2.convertScaleAbs(cv2.Sobel(f, cv2.CV_16S, 1, 0, ksize=3))
+        _, bw = cv2.threshold(gx, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, kx)
+        n, _, st, _ = cv2.connectedComponentsWithStats(bw)
+        achadas = []
+        for j in range(1, n):
+            x, y, w, h, area = st[j]
+            cx = (x + w / 2) / LW_
+            if .15 * LW_ <= w <= .95 * LW_ and .02 * LH_ <= h <= .09 * LH_ and abs(cx - .5) < .2 and area > .45 * w * h \
+                    and .2 * LH_ < y + h / 2 < .97 * LH_:
+                achadas.append((y, y + h))
+        caixas.append(achadas)
+    p.wait()
+    n = len(quadros)
+    if n < 10:
+        return None
+    melhor = None
+    for c in range(10, 97, 2):  # faixas de 6% da altura, passo de 2%
+        y0, y1 = (c - 3) / 100 * LH_, (c + 3) / 100 * LH_
+        com = [i for i, cx in enumerate(caixas) if any(y0 <= (a + b) / 2 < y1 for a, b in cx)]
+        frac = len(com) / n
+        if frac < .25 or (melhor and frac <= melhor["frac"]):
+            continue
+        ya, yb = int(y0), int(y1)
+        dif = [np.abs(quadros[i][ya:yb].astype(np.int16) - quadros[j][ya:yb]).mean() for i, j in zip(com, com[1:])]
+        if dif and np.median(dif) > 6:  # o texto muda: é legenda, não selo parado
+            melhor = {"faixa": [round((c - 3) / 100, 2), round((c + 3) / 100, 2)], "frac": round(frac, 2)}
+    return melhor
+
+
 def job_preparar(job, tmp):
     e = job["entrada"]
     video = os.path.join(tmp, "original")
@@ -264,7 +315,11 @@ def job_preparar(job, tmp):
     png = os.path.join(tmp, "selos.png")
     caixas = selos(video, png)
     log(f"  {len(caixas)} selo(s) em {time.time() - t0:.0f}s")
-    prep = {"largura": W, "altura": H, "duracao": round(dur, 2), "cenas": cenas, "rostos": rost, "selos": caixas}
+    t0 = time.time()
+    leg = legenda_queimada(video, W, H, dur)
+    log(f"  legenda gravada: {'sim' if leg else 'não'} em {time.time() - t0:.0f}s")
+    prep = {"largura": W, "altura": H, "duracao": round(dur, 2), "cenas": cenas, "rostos": rost, "selos": caixas,
+            "legenda_queimada": leg}
     fj = os.path.join(tmp, "preparar.json")
     json.dump(prep, open(fj, "w"))
     avisos = []
@@ -272,7 +327,11 @@ def job_preparar(job, tmp):
         avisos.append("o vídeo já é vertical: os cortes usam o quadro inteiro, sem enquadrar por rosto")
     if rost and com_rosto / len(rost) < .15:
         avisos.append("quase nenhum rosto encontrado: os cortes vão usar o quadro inteiro com fundo desfocado")
+    if leg:
+        avisos.append("o vídeo já parece ter legenda gravada no quadro: os cortes podem sair com duas legendas; "
+                      "dá para marcar 'não pôr nossa legenda'")
     return {
+        "legenda_queimada": leg,
         "duracao_s": round(dur, 2), "largura": W, "altura": H,
         "trocas_de_camera": len(cenas), "amostras_com_rosto": com_rosto, "amostras": len(rost), "selos": caixas,
         "preparar_path": subir(job["id"], "preparar.json", fj, "application/json"),
@@ -582,13 +641,27 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             ev.append(f'Dialogue: 0,{ts(a)},{ts(b)},Leg,,0,0,0,,{{\\an5\\pos(540,{y}){pop}}}{txt}')
     open(saida, 'w', encoding='utf-8').write(cab + '\n'.join(ev) + '\n')
 
+def _fim_de_frase(w):
+    return w.rstrip('"\')»”').endswith(('.', '?', '!', '…'))
+
+
 def ajustar(ini, fim, pal):
-    dentro = [i for i, p in enumerate(pal) if p[1] >= ini - .3 and p[2] <= fim + .3]
+    """Fim = fim da última palavra que termina até o ponto pedido (+0,25 s), nunca a palavra seguinte.
+    Tolerância de 0,3 s só para a palavra que fecha frase (pontuação final) e para a que abre frase no início."""
+    def entra_ini(i, p):
+        if p[1] >= ini:
+            return True
+        return p[1] >= ini - .3 and (i == 0 or _fim_de_frase(pal[i - 1][0]))
+
+    def entra_fim(p):
+        return p[2] <= fim + .05 or (p[2] <= fim + .3 and _fim_de_frase(p[0]))
+
+    dentro = [i for i, p in enumerate(pal) if entra_ini(i, p) and entra_fim(p)]
     if not dentro:
         return ini, fim, []
     i0, i1 = dentro[0], dentro[-1]
     a = max(pal[i0][1] - .12, pal[i0 - 1][2] if i0 else 0)
-    b = pal[i1][2] + .35
+    b = pal[i1][2] + .25
     if i1 + 1 < len(pal):
         b = min(b, pal[i1 + 1][1] - .03)
     return a, b, pal[i0:i1 + 1]
@@ -620,7 +693,7 @@ def job_cortar(job, tmp):
     segs = segmentos(ini, fim, prep.get("cenas") or [], prep.get("rostos") or [], W, H)
     segs_rel = [[a - ini, b - ini, l] for a, b, l in segs]
     ass = os.path.join(tmp, nome + ".ass")
-    legenda_ass(rel, segs_rel, (e.get("texto_tela") or "").strip(), ass)
+    legenda_ass([] if e.get("sem_legenda") else rel, segs_rel, (e.get("texto_tela") or "").strip(), ass)
     k_seg = len(segs_rel)
     pres = selos_presentes(video, ini, dur, fsel, sel) if sel else []
     pre, ent = [], "[0:v]"
@@ -671,6 +744,156 @@ def job_cortar(job, tmp):
     }
 
 
+# ---------------------------------------------------------------- C4: corte animado (Papel recortado)
+def recorte_pessoa(lay, W, H, alvo_w, alvo_h):
+    """Retângulo da fonte com a proporção alvo, centrado na pessoa daquele plano (igual ao animar.py)."""
+    ch = H
+    cw = min(W, int(ch * alvo_w / alvo_h))
+    if lay['tipo'] == 'um':
+        cx = lay['cx'] * W
+    elif lay['tipo'] == 'dois':
+        cx = (lay['rostos'][0]['cx'] + lay['rostos'][1]['cx']) / 2 * W
+    else:
+        cx = W / 2
+    x = int(min(max(cx - cw / 2, 0), W - cw)) // 2 * 2
+    return cw // 2 * 2, ch // 2 * 2, x
+
+
+def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, tmp):
+    pre, ent = [], '[0:v]'
+    for k, ((x0, y0, x1, y1), iv) in enumerate(zip(sel, pres)):
+        if not iv:
+            continue
+        bx, by = max(int(max(x0 - .01, 0) * W) // 2 * 2, 2), max(int(max(y0 - .01, 0) * H) // 2 * 2, 2)
+        bw = min(int(min(x1 + .01, 1) * W) // 2 * 2 - bx, W - bx - 2)
+        bh = min(int(min(y1 + .01, 1) * H) // 2 * 2 - by, H - by - 2)
+        quando = '+'.join(f'between(t,{a:.2f},{b:.2f})' for a, b in iv)
+        pre.append(f"{ent}delogo=x={bx}:y={by}:w={bw}:h={bh}:enable='{quando}'[sl{k}]")
+        ent = f'[sl{k}]'
+    n = len(segs)
+    pre.append(f'{ent}split={n}' + ''.join(f'[e{k}]' for k in range(n)) if n > 1 else f'{ent}null[e0]')
+    partes = []
+    for k, (a, b, lay) in enumerate(segs):
+        cw, ch, x = recorte_pessoa(lay, W, H, alvo_w, alvo_h)
+        partes.append(f'[e{k}]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,crop={cw}:{ch}:{x}:0,'
+                      f'scale={alvo_w}:{alvo_h},setsar=1[v{k}]')
+    fc = ';'.join(pre + partes) + ';' + ''.join(f'[v{k}]' for k in range(n)) + f'concat=n={n}:v=1:a=0,fps=30[vo]'
+    ff = os.path.join(tmp, os.path.basename(saida) + '.filtro.txt')
+    open(ff, 'w', encoding='utf-8').write(fc)
+    resto = ['-map', '[vo]', '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+             '-pix_fmt', 'yuv420p', '-g', '30', '-movflags', '+faststart', saida]
+    try:
+        sh('ffmpeg', '-v', 'error', '-y', '-ss', f'{ini:.3f}', '-t', f'{dur:.3f}', '-i', video, '-/filter_complex', ff, *resto)
+    except RuntimeError as er:  # ffmpeg antigo (antes da 7): mesma coisa com -filter_complex_script
+        if 'filter_complex' not in str(er):
+            raise
+        sh('ffmpeg', '-v', 'error', '-y', '-ss', f'{ini:.3f}', '-t', f'{dur:.3f}', '-i', video, '-filter_complex_script', ff, *resto)
+
+
+def conferir_roteiro(rot, dur):
+    """Confere o roteiro antes de gastar tempo de render: modos, cenas, ícones e tempos dentro do corte."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("kit", ANIMAR / "kit.py")
+    kit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kit)
+    erros = []
+    modos = rot.get("modos") or []
+    for m in modos:
+        if m.get("modo") not in ("animacao", "dividida", "pessoa"):
+            erros.append(f"modo desconhecido: {m.get('modo')}")
+    if not rot.get("cenas"):
+        erros.append("roteiro sem cenas")
+    for i, c in enumerate(rot.get("cenas") or []):
+        if not (0 <= float(c.get("ini", -1)) < float(c.get("fim", -1)) <= dur + .5):
+            erros.append(f"cena {i + 1}: tempo fora do corte")
+        for el in c.get("elementos") or []:
+            if el.get("tipo") == "icone" and el.get("nome") not in kit.ICONES:
+                erros.append(f"cena {i + 1}: ícone desconhecido '{el.get('nome')}'")
+            if el.get("tipo") == "boneco":
+                est = el.get("estilo") or {}
+                if est.get("humor", "feliz") not in ("feliz", "triste", "surpreso", "bravo"):
+                    erros.append(f"cena {i + 1}: humor desconhecido '{est.get('humor')}'")
+                if est.get("acessorio") not in (None, "gravata", "oculos", "chapeu", "bengala", "maleta"):
+                    erros.append(f"cena {i + 1}: acessório desconhecido '{est.get('acessorio')}'")
+            if el.get("tipo") not in ("icone", "boneco", "barra"):
+                erros.append(f"cena {i + 1}: elemento desconhecido '{el.get('tipo')}'")
+    return erros
+
+
+def renderizar(proj, saida):
+    """Render sem tela (Chrome headless) do projeto HyperFrames; devolve os segundos gastos."""
+    t0 = time.time()
+    r = subprocess.run(["npx", "--yes", HYPERFRAMES, "render", "--output", saida], cwd=proj,
+                       capture_output=True, text=True, errors="replace")
+    if r.returncode or not os.path.exists(saida):
+        raise RuntimeError(f"render do HyperFrames falhou: {(r.stderr or r.stdout)[-900:]}")
+    return time.time() - t0
+
+
+def job_montar_animado(job, tmp):
+    import shutil
+    e = job["entrada"]
+    n = int(e["ordem"])
+    nome = f"corte-{n:02d}-animado"
+    rot = e.get("roteiro")
+    if isinstance(rot, str):
+        rot = json.loads(rot)
+    if not isinstance(rot, dict):
+        raise Recusado("o corte não tem roteiro de cenas aprovado")
+    ini, fim = float(e["ini_real"]), float(e["fim_real"])
+    dur = round(fim - ini, 2)
+    erros = conferir_roteiro(rot, dur)
+    if erros:
+        raise Recusado("roteiro com problema: " + "; ".join(erros[:6]))
+    video = os.path.join(tmp, "original")
+    fprep, fpal, fsel = (os.path.join(tmp, x) for x in ("preparar.json", "palavras-corte.json", "selos.png"))
+    baixar(e["video_url"], video)
+    baixar(e["preparar_url"], fprep)
+    baixar(e["palavras_corte_url"], fpal)
+    prep = json.load(open(fprep))
+    W, H, _ = sonda(video)
+    sel = prep.get("selos") or []
+    if sel:
+        baixar(e["selos_url"], fsel)
+    pres = selos_presentes(video, ini, dur, fsel, sel) if sel else []
+    segs = [[a - ini, b - ini, l] for a, b, l in segmentos(ini, fim, prep.get("cenas") or [], prep.get("rostos") or [], W, H)]
+
+    proj = os.path.join(tmp, nome)
+    ast = os.path.join(proj, "assets")
+    shutil.copytree(ANIMAR / "modelo" / "assets", ast)
+    shutil.copy(FONTES / "ArchivoBlack-Regular.ttf", ast)
+    for f in ("hyperframes.json", "package.json", "meta.json"):
+        txt = (ANIMAR / "modelo" / f).read_text(encoding="utf-8").replace("corte-disney", nome)
+        open(os.path.join(proj, f), "w", encoding="utf-8").write(txt)
+    t0 = time.time()
+    # a pessoa começa onde a faixa da legenda termina (y=1140), para a faixa não cobrir a cabeça
+    video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1080, 780, os.path.join(ast, "pessoa-dividida.mp4"), tmp)
+    video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1000, 588, os.path.join(ast, "pessoa-quadro.mp4"), tmp)
+    sh("ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video,
+       "-vn", "-c:a", "aac", "-b:a", "192k", "-af", "afade=t=in:d=0.04", os.path.join(ast, "voz.m4a"))
+    os.remove(video)
+    log(f"  {nome}: pessoa e voz em {time.time() - t0:.0f}s")
+    rot = {k: rot[k] for k in ("modos", "correcoes", "destaques", "cenas") if k in rot}
+    rot.update({"audio": "assets/voz.m4a", "duracao": dur, "palavras_arquivo": fpal,
+                "videos": {"dividida": "assets/pessoa-dividida.mp4", "quadro": "assets/pessoa-quadro.mp4"}})
+    rf = os.path.join(tmp, "roteiro-completo.json")
+    json.dump(rot, open(rf, "w", encoding="utf-8"), ensure_ascii=False)
+    sh(sys.executable, str(ANIMAR / "montar.py"), rf, proj)
+    saida = os.path.join(tmp, nome + ".mp4")
+    seg_render = renderizar(proj, saida)
+    log(f"  {nome}: render em {seg_render:.0f}s ({len(rot['cenas'])} cenas, {dur:.0f} s de vídeo)")
+    w2, h2, d2 = sonda(saida)
+    if (w2, h2) != (LW, LH) or abs(d2 - dur) > .8:
+        raise RuntimeError(f"animado saiu {w2}x{h2} com {d2:.1f}s; esperado {LW}x{LH} com {dur:.1f}s")
+    capa = os.path.join(tmp, nome + ".jpg")
+    sh("ffmpeg", "-v", "error", "-y", "-ss", str(min(3.0, dur / 2)), "-i", saida, "-frames:v", "1", "-vf", "scale=360:-2", capa)
+    return {
+        "duracao_s": round(d2, 2), "cenas": len(rot["cenas"]), "render_s": round(seg_render),
+        "animado_path": subir(job["id"], nome + ".mp4", saida, "video/mp4"),
+        "capa_animado_path": subir(job["id"], nome + ".jpg", capa, "image/jpeg"),
+    }
+
+
 # ---------------------------------------------------------------- laço principal
 def sinal_de_vida(job_id, parar):
     """A fábrica devolve à fila um job sem notícia há 10 min; avisa a cada 3 min que ainda está trabalhando."""
@@ -685,7 +908,12 @@ def main():
     inicio = time.time()
     feitos = 0
     while time.time() - inicio < MAX_MIN * 60:
-        r = api("pegar", {"tipos": TIPOS})
+        try:
+            r = api("pegar", {"tipos": TIPOS})
+        except RuntimeError as er:  # site publicado ainda sem a C4: pede só os tipos que ele conhece
+            if " 400" not in str(er):
+                raise
+            r = api("pegar", {"tipos": TIPOS[:3]})
         job = r.get("job")
         if not job:
             log("fila vazia")
@@ -696,7 +924,8 @@ def main():
         threading.Thread(target=sinal_de_vida, args=(job["id"], parar), daemon=True).start()
         with tempfile.TemporaryDirectory() as tmp:
             try:
-                fazer = {"cortes_preparar": job_preparar, "transcricao_palavras": job_transcricao, "cortes_cortar": job_cortar}[job["tipo"]]
+                fazer = {"cortes_preparar": job_preparar, "transcricao_palavras": job_transcricao, "cortes_cortar": job_cortar,
+                         "cortes_montar_animado": job_montar_animado}[job["tipo"]]
                 res = fazer(job, tmp)
                 api("concluir", {"job_id": job["id"], "status": "pronto", "resultado": res, "custo_usd": 0})
                 log("pronto em", round(time.time() - t0), "s")
