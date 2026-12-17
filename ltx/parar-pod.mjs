@@ -1,7 +1,7 @@
 // Desliga (termina) UM pod específico da fábrica que ficou travado ao ligar.
 // Uso: workflow "RunPod — consulta" com script=parar-pod.mjs. O id fica fixo aqui para não atingir outro pod.
 const KEY = process.env.RUNPOD_API_KEY;
-const ALVO = "yxshm86g3z2hj5"; // 17/12: L40S presa em "ligando" sem sinal desde 13:08 UTC
+const ALVO = "44nhq990hya4d6"; // 17/12: L40S presa em "ligando" sem sinal desde 19:36 UTC
 const gql = async (query) => {
   const r = await fetch(`https://api.runpod.io/graphql?api_key=${KEY}`, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query }),
