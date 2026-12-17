@@ -2,9 +2,11 @@
 # Pega jobs em /api/public/fabrica/cortes-animados/worker/* (mesmo contrato do Vídeo animado):
 #   cortes_preparar       mede a duração real (recusa acima de 60 min), acha trocas de câmera, rostos e
 #                         selos fixos (QR/logo) e sobe preparar.json + selos.png para o pedido.
+#   cortes_cortar         (C3) corta UM corte aprovado: 1080x1920, legenda amarela palavra a palavra com as correções,
+#                         texto de tela nos 2,5 s iniciais, enquadramento por rosto, selos apagados; sobe corte-NN.mp4.
 #   transcricao_palavras  transcrição palavra a palavra (parakeet local, CPU) com início e fim de cada palavra;
 #                         sobe palavras.json e devolve o texto em linhas [mm:ss–mm:ss] para a escolha dos cortes.
-# A escolha dos cortes (Gemini) e a aprovação ficam no app. Cortar e animar são as fases C3/C4.
+# A escolha dos cortes (Gemini) e a aprovação ficam no app. Animar é a fase C4.
 #
 # Uso: python cortes_animados/worker.py           (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
 #      CA_SIMULADO=<pasta> python ...              (teste local: jobs em <pasta>/jobs/*.json, saídas em <pasta>/saida)
@@ -24,7 +26,10 @@ SIM = os.environ.get("CA_SIMULADO")
 AQUI = Path(__file__).resolve().parent
 MODELO_ROSTO = str(AQUI / "modelos" / "face_detection_yunet_2023mar.onnx")
 LIMITE_S = 3600  # 60 min
-TIPOS = ["cortes_preparar", "transcricao_palavras"]
+TIPOS = ["cortes_preparar", "transcricao_palavras", "cortes_cortar"]
+FONTES = AQUI / "fontes"
+FONTE = "Archivo Black"  # fonte livre (OFL) parecida com Arial Black, que não pode ir para o repositório
+LW, LH = 1080, 1920
 
 
 def log(*a):
@@ -361,6 +366,311 @@ def job_transcricao(job, tmp):
     }
 
 
+# ---------------------------------------------------------------- cortar (C3), igual ao cortar.py cortar do PC
+def selos_presentes(video, ini, dur, mascara_png, caixas, fps=2):
+    """Para cada caixa, os intervalos (relativos ao corte) em que o selo está na tela."""
+    import cv2
+    if not caixas:
+        return []
+    mask = cv2.imread(mascara_png, cv2.IMREAD_GRAYSCALE) > 0
+    p = subprocess.Popen(['ffmpeg', '-v', 'error', '-ss', f'{ini:.3f}', '-t', f'{dur:.3f}', '-i', video, '-an', '-vf',
+                          f'fps={fps},scale={SW}:{SH},format=gray', '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
+    regs = []
+    for x0, y0, x1, y1 in caixas:
+        a, b, c, d = int(x0 * SW), int(y0 * SH), int(x1 * SW), int(y1 * SH)
+        regs.append((a, b, c, d, mask[b:d, a:c]))
+    bs = [[] for _ in caixas]
+    while True:
+        buf = p.stdout.read(SW * SH)
+        if len(buf) < SW * SH:
+            break
+        e = _bordas(np.frombuffer(buf, np.uint8).reshape(SH, SW))
+        for k, (a, b, c, d, m) in enumerate(regs):
+            bs[k].append(e[b:d, a:c])
+    p.wait()
+    vis = []
+    for (a, b, c, d, m), es in zip(regs, bs):
+        if not es:
+            vis.append([])
+            continue
+        es = np.array(es)
+        # 1) bate com o desenho do selo achado no vídeo todo
+        tot = max(m.sum(), 1)
+        v1 = (es & m).sum(axis=(1, 2)) / tot > .3
+        # 2) outro selo no mesmo lugar: bordas que ficam iguais ao longo do corte (cenário muda com a câmera)
+        molde = es.mean(axis=0) >= .7
+        mt = molde.sum()
+        v2 = (es & molde).sum(axis=(1, 2)) / max(mt, 1) > .6 if mt > molde.size * .08 else np.zeros(len(es), bool)
+        vis.append(list(v1 | v2))
+    out = []
+    for k, v in enumerate(vis):
+        iv = []
+        for j, on in enumerate(v):
+            t = j / fps
+            if on:
+                if iv and t - .5 - iv[-1][1] < 1.01:
+                    iv[-1][1] = t + 1
+                else:
+                    iv.append([max(t - .5, 0), t + 1])
+        out.append(iv)
+    return out
+
+def _norm(w):
+    return re.sub(r'[^\wÀ-ÿ]+', '', w.lower())
+
+def corrigir(pal, regras):
+    """Troca palavras (ou sequências) que a transcrição errou; mantém tempos e pontuação final."""
+    if not regras:
+        return pal, 0
+    out, i, n = [], 0, 0
+    nz = [_norm(p[0]) for p in pal]
+    while i < len(pal):
+        for chave, novo in regras:
+            k = len(chave)
+            if tuple(nz[i:i + k]) == chave:
+                fim = re.search(r'[.,;:!?…]+$', pal[i + k - 1][0])
+                a, b = pal[i][1], pal[i + k - 1][2]
+                ws = novo.split()  # uma palavra por item, tempo dividido por igual (legenda e Animar contam palavras)
+                for j, w in enumerate(ws):
+                    out.append([w + (fim.group() if fim and j == len(ws) - 1 else ''),
+                                round(a + (b - a) * j / len(ws), 3), round(a + (b - a) * (j + 1) / len(ws), 3)])
+                i += k
+                n += 1
+                break
+        else:
+            out.append(pal[i])
+            i += 1
+    return out, n
+
+def grupos_de_rosto(amostras):
+    pts = sorted((c for cs in amostras for c in cs), key=lambda c: c[0])
+    if not pts:
+        return []
+    gs = [[pts[0]]]
+    for c in pts[1:]:
+        (gs.append([c]) if c[0] - gs[-1][-1][0] > .12 else gs[-1].append(c))
+    n = max(len(amostras), 1)
+    out = []
+    for g in gs:
+        a = np.array(g)
+        out.append({'freq': min(len(g) / n, 1), 'cx': float(np.median(a[:, 0])),
+                    'cy': float(np.median(a[:, 1])), 'tam': float(np.median(a[:, 3]))})
+    return sorted(out, key=lambda g: -g['freq'] * g['tam'])
+
+
+def enquadrar(amostras, W, H):
+    if W / H < .8:
+        return {'tipo': 'inteiro'}
+    gs = grupos_de_rosto(amostras)
+    fortes = [g for g in gs if g['freq'] >= .35]
+    cw = H * 9 / 16
+    if len(fortes) >= 2:
+        a, b = sorted(fortes[:2], key=lambda g: g['cx'])
+        if (b['cx'] - a['cx']) * W < cw * .75:  # cabem os dois num quadro só
+            return {'tipo': 'um', 'cx': (a['cx'] + b['cx']) / 2}
+        return {'tipo': 'dois', 'rostos': [a, b]}
+    if fortes:
+        return {'tipo': 'um', 'cx': fortes[0]['cx']}
+    if gs and gs[0]['freq'] >= .15:
+        return {'tipo': 'um', 'cx': gs[0]['cx']}
+    return {'tipo': 'fundo'}
+
+
+def filtro_segmento(k, a, b, lay, W, H, ent='[0:v]'):
+    base = f'{ent}trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS'
+    if lay['tipo'] == 'inteiro':
+        return f'{base},scale={LW}:{LH}:force_original_aspect_ratio=decrease,pad={LW}:{LH}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{k}]'
+    if lay['tipo'] == 'fundo':
+        return (f'{base},split[f{k}a][f{k}b];[f{k}a]scale={LW}:{LH}:force_original_aspect_ratio=increase,'
+                f'crop={LW}:{LH},boxblur=24:2,eq=brightness=-0.08[f{k}bg];[f{k}b]scale={LW}:-2[f{k}fg];'
+                f'[f{k}bg][f{k}fg]overlay=0:(H-h)/2,setsar=1[v{k}]')
+    if lay['tipo'] == 'um':
+        cw = int(H * 9 / 16) // 2 * 2
+        x = int(min(max(lay['cx'] * W - cw / 2, 0), W - cw)) // 2 * 2
+        return f'{base},crop={cw}:{H}:{x}:0,scale={LW}:{LH},setsar=1[v{k}]'
+    # dois: um em cima, outro embaixo (1080x960 cada)
+    partes = []
+    for j, r in enumerate(lay['rostos']):
+        ch = min(H, max(H * .5, r['tam'] * H * 3.4))
+        cw = min(W / 2, ch * 9 / 8)
+        ch = cw * 8 / 9
+        x = min(max(r['cx'] * W - cw / 2, 0), W - cw)
+        y = min(max(r['cy'] * H - ch * .42, 0), H - ch)
+        partes.append(f'[d{k}{j}]crop={int(cw)//2*2}:{int(ch)//2*2}:{int(x)//2*2}:{int(y)//2*2},scale={LW}:{LH//2},setsar=1[d{k}{j}o]')
+    return f'{base},split[d{k}0][d{k}1];' + ';'.join(partes) + f';[d{k}0o][d{k}1o]vstack[v{k}]'
+
+
+def segmentos(ini, fim, cenas, rost, W, H):
+    cortes = [ini] + [t for t in cenas if ini + .3 < t < fim - .3] + [fim]
+    segs = []
+    for a, b in zip(cortes, cortes[1:]):
+        am = [c for t, c in rost if a <= t < b]
+        if not am:
+            meio = (a + b) / 2
+            am = [min(rost, key=lambda r: abs(r[0] - meio))[1]] if rost else []
+        segs.append([a, b, enquadrar(am, W, H)])
+    # junta vizinhos iguais
+    out = []
+    for s in segs:
+        if out and mesmo(out[-1][2], s[2], W):
+            out[-1][1] = s[1]
+        else:
+            out.append(s)
+    return out
+
+
+def mesmo(l1, l2, W):
+    if l1['tipo'] != l2['tipo']:
+        return False
+    if l1['tipo'] == 'um':
+        return abs(l1['cx'] - l2['cx']) * W < 40
+    if l1['tipo'] == 'dois':
+        return all(abs(p['cx'] - q['cx']) < .03 for p, q in zip(l1['rostos'], l2['rostos']))
+    return True
+
+def ts(t):
+    t = max(t, 0)
+    return f'{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}'
+
+
+def limpar(w):
+    return re.sub(r'[.,;:]+$', '', w).upper()
+
+
+def legenda_ass(pal, segs, texto_tela, saida):
+    def y_em(t):
+        for a, b, lay in segs:
+            if a <= t < b:
+                return 960 if lay['tipo'] == 'dois' else 1400
+        return 1400
+    cab = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {LW}
+PlayResY: {LH}
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Leg,{FONTE},80,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,7,3,5,60,60,0,1
+Style: Tela,{FONTE},72,&H00000000,&H00000000,&H0000E5FF,&H00000000,0,0,0,0,100,100,0,0,3,18,0,8,80,80,150,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    ev = []
+    if texto_tela:
+        ev.append(f'Dialogue: 1,{ts(0)},{ts(2.6)},Tela,,0,0,0,,{{\\fad(0,200)}}{texto_tela.upper()}')
+    grupos, cur = [], []
+    for i, p in enumerate(pal):
+        cur.append(p)
+        pausa = pal[i + 1][1] - p[2] if i + 1 < len(pal) else 9
+        if len(cur) >= 3 or p[0][-1:] in '.,?!;:' or pausa > .45 or p[2] - cur[0][1] > 1.4:
+            grupos.append(cur)
+            cur = []
+    if cur:
+        grupos.append(cur)
+    for gi, g in enumerate(grupos):
+        fim_g = g[-1][2] + .25
+        if gi + 1 < len(grupos):
+            fim_g = min(fim_g, grupos[gi + 1][0][1])
+        y = y_em(g[0][1])
+        for j, p in enumerate(g):
+            a = g[0][1] if j == 0 else p[1]
+            b = g[j + 1][1] if j + 1 < len(g) else fim_g
+            txt = ' '.join(('{\\c&H00E5FF&}' + limpar(q[0]) + '{\\c&HFFFFFF&}') if q is p else limpar(q[0]) for q in g)
+            pop = '\\fscx85\\fscy85\\t(0,90,\\fscx100\\fscy100)' if j == 0 else ''
+            ev.append(f'Dialogue: 0,{ts(a)},{ts(b)},Leg,,0,0,0,,{{\\an5\\pos(540,{y}){pop}}}{txt}')
+    open(saida, 'w', encoding='utf-8').write(cab + '\n'.join(ev) + '\n')
+
+def ajustar(ini, fim, pal):
+    dentro = [i for i, p in enumerate(pal) if p[1] >= ini - .3 and p[2] <= fim + .3]
+    if not dentro:
+        return ini, fim, []
+    i0, i1 = dentro[0], dentro[-1]
+    a = max(pal[i0][1] - .12, pal[i0 - 1][2] if i0 else 0)
+    b = pal[i1][2] + .35
+    if i1 + 1 < len(pal):
+        b = min(b, pal[i1 + 1][1] - .03)
+    return a, b, pal[i0:i1 + 1]
+
+
+def job_cortar(job, tmp):
+    e = job["entrada"]
+    n = int(e["ordem"])
+    nome = f"corte-{n:02d}"
+    video = os.path.join(tmp, "original")
+    baixar(e["video_url"], video)
+    fprep, fpal, fsel = (os.path.join(tmp, x) for x in ("preparar.json", "palavras.json", "selos.png"))
+    baixar(e["preparar_url"], fprep)
+    baixar(e["palavras_url"], fpal)
+    prep = json.load(open(fprep))
+    pal = json.load(open(fpal, encoding="utf-8"))
+    regras = sorted(((tuple(_norm(x) for x in k.split()), v) for k, v in (e.get("correcoes") or {}).items()
+                     if not str(k).startswith("_") and str(v).strip()), key=lambda r: -len(r[0]))
+    pal, ntroc = corrigir(pal, regras)
+    W, H, _ = sonda(video)
+    sel = prep.get("selos") or []
+    if sel:
+        baixar(e["selos_url"], fsel)
+    ini, fim, ps = ajustar(float(e["ini"]), float(e["fim"]), pal)
+    dur = fim - ini
+    if not ps or dur < 5:
+        raise Recusado("o trecho escolhido não tem fala reconhecida")
+    rel = [[p[0], round(p[1] - ini, 2), round(p[2] - ini, 2)] for p in ps]
+    segs = segmentos(ini, fim, prep.get("cenas") or [], prep.get("rostos") or [], W, H)
+    segs_rel = [[a - ini, b - ini, l] for a, b, l in segs]
+    ass = os.path.join(tmp, nome + ".ass")
+    legenda_ass(rel, segs_rel, (e.get("texto_tela") or "").strip(), ass)
+    k_seg = len(segs_rel)
+    pres = selos_presentes(video, ini, dur, fsel, sel) if sel else []
+    pre, ent = [], "[0:v]"
+    for k, ((x0, y0, x1, y1), iv) in enumerate(zip(sel, pres)):
+        if not iv:
+            continue
+        pad = .01
+        bx, by = int(max(x0 - pad, 0) * W) // 2 * 2, int(max(y0 - pad, 0) * H) // 2 * 2
+        bw, bh = int(min(x1 + pad, 1) * W) // 2 * 2 - bx, int(min(y1 + pad, 1) * H) // 2 * 2 - by
+        quando = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in iv)
+        bx, by = max(bx, 2), max(by, 2)
+        bw, bh = min(bw, W - bx - 2), min(bh, H - by - 2)
+        pre.append(f"{ent}delogo=x={bx}:y={by}:w={bw}:h={bh}:enable='{quando}'[sl{k}]")
+        ent = f"[sl{k}]"
+    if pre:
+        pre.append(f"{ent}split={k_seg}" + "".join(f"[e{k}]" for k in range(k_seg)) if k_seg > 1 else f"{ent}null[e0]")
+        entradas = [f"[e{k}]" for k in range(k_seg)]
+    else:
+        entradas = ["[0:v]"] * k_seg
+    partes = pre + [filtro_segmento(k, a, b, l, W, H, entradas[k]) for k, (a, b, l) in enumerate(segs_rel)]
+    fc = ";".join(partes) + ";" + "".join(f"[v{k}]" for k in range(k_seg)) + \
+        f"concat=n={k_seg}:v=1:a=0,fps=30,subtitles={nome}.ass:fontsdir={FONTES.as_posix()}[vo]"
+    open(os.path.join(tmp, nome + ".filtro.txt"), "w", encoding="utf-8").write(fc)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video,
+                        "-/filter_complex", nome + ".filtro.txt", "-map", "[vo]", "-map", "0:a:0",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "8M", "-bufsize", "16M", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "160k", "-af", "afade=t=in:d=0.04", "-movflags", "+faststart", nome + ".mp4"],
+                       cwd=tmp, capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        raise RuntimeError(f"ffmpeg falhou no corte: {r.stderr[-800:]}")
+    mp4 = os.path.join(tmp, nome + ".mp4")
+    sh("ffmpeg", "-v", "error", "-y", "-ss", "1.2", "-i", mp4, "-frames:v", "1", "-vf", "scale=360:-2", os.path.join(tmp, nome + ".jpg"))
+    fp = os.path.join(tmp, nome + "-palavras.json")
+    json.dump(rel, open(fp, "w", encoding="utf-8"), ensure_ascii=False)
+    # conferência mínima: tamanho do quadro e duração
+    w2, h2, d2 = sonda(mp4)
+    if (w2, h2) != (LW, LH) or abs(d2 - dur) > .6:
+        raise RuntimeError(f"corte saiu {w2}x{h2} com {d2:.1f}s; esperado {LW}x{LH} com {dur:.1f}s")
+    tipos = sorted({l["tipo"] for _, _, l in segs})
+    apagados = sum(len(iv) > 0 for iv in pres)
+    log(f"  {nome}: {mmss(ini)}–{mmss(fim)} ({dur:.0f} s), {len(segs)} plano(s) {tipos}, {ntroc} correção(ões), {apagados} selo(s) apagado(s)")
+    return {
+        "ini_real": round(ini, 2), "fim_real": round(fim, 2), "duracao_s": round(dur, 2),
+        "enquadramentos": tipos, "planos": len(segs), "correcoes_aplicadas": ntroc, "selos_apagados": apagados,
+        "resultado_path": subir(job["id"], nome + ".mp4", mp4, "video/mp4"),
+        "capa_path": subir(job["id"], nome + ".jpg", os.path.join(tmp, nome + ".jpg"), "image/jpeg"),
+        "palavras_path": subir(job["id"], nome + "-palavras.json", fp, "application/json"),
+    }
+
+
 # ---------------------------------------------------------------- laço principal
 def sinal_de_vida(job_id, parar):
     """A fábrica devolve à fila um job sem notícia há 10 min; avisa a cada 3 min que ainda está trabalhando."""
@@ -386,7 +696,8 @@ def main():
         threading.Thread(target=sinal_de_vida, args=(job["id"], parar), daemon=True).start()
         with tempfile.TemporaryDirectory() as tmp:
             try:
-                res = job_preparar(job, tmp) if job["tipo"] == "cortes_preparar" else job_transcricao(job, tmp)
+                fazer = {"cortes_preparar": job_preparar, "transcricao_palavras": job_transcricao, "cortes_cortar": job_cortar}[job["tipo"]]
+                res = fazer(job, tmp)
                 api("concluir", {"job_id": job["id"], "status": "pronto", "resultado": res, "custo_usd": 0})
                 log("pronto em", round(time.time() - t0), "s")
             except Recusado as e:

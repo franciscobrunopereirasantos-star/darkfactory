@@ -53,16 +53,34 @@ jobs:
           PY
           CA_SIMULADO=/tmp/sim python cortes_animados/worker.py
           python - <<'PY'
+          import json, os
+          s = "/tmp/sim/saida/"
+          pal = json.load(open(s + "teste-1-palavras.json"))
+          ini = pal[0][1]; fim = min(pal[-1][2], ini + 40)
+          json.dump({"id": "teste-2", "tipo": "cortes_cortar", "entrada": {
+              "ordem": 1, "ini": ini, "fim": fim, "texto_tela": "TESTE DO CORTE",
+              "video_url": os.environ["URL"], "preparar_url": "file://" + s + "teste-0-preparar.json",
+              "selos_url": "file://" + s + "teste-0-selos.png", "palavras_url": "file://" + s + "teste-1-palavras.json",
+              "correcoes": {"exemplo errado": "Exemplo Certo"}}}, open("/tmp/sim/jobs/2.json", "w"))
+          PY
+          CA_SIMULADO=/tmp/sim python cortes_animados/worker.py
+          python - <<'PY'
           import json, glob
+          # só metadados: nada de transcrição nem texto da fala no log (repositório público)
           for f in sorted(glob.glob("/tmp/sim/saida/*.concluido.json")):
               j = json.load(open(f))
-              r = j.get("resultado") or {}
-              txt = r.pop("transcricao_texto", "")
-              print("RESULTADO", j["job_id"], j["status"], j.get("erro", ""), json.dumps(r, ensure_ascii=False)[:1500])
-              if txt:
-                  print("TRANSCRICAO_INICIO\n" + txt[:1500] + "\nTRANSCRICAO_FIM")
+              r = {k: v for k, v in (j.get("resultado") or {}).items() if k != "transcricao_texto"}
+              print("RESULTADO", j["job_id"], j["status"], (j.get("erro") or "")[:300], json.dumps(r)[:800])
           PY
-          ls -la /tmp/sim/saida
+          mkdir -p /tmp/quadros && cp /tmp/sim/saida/teste-2-corte-01.mp4 /tmp/quadros/ 2>/dev/null || true
+          ffmpeg -v error -i /tmp/sim/saida/teste-2-corte-01.mp4 -vf "fps=1/4,scale=270:-2,tile=4x2" -frames:v 1 /tmp/quadros/folha.jpg || true
+      - name: Guardar o corte do teste (1 dia)
+        if: ${{ github.event.inputs.teste_video_url != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: corte-teste
+          path: /tmp/quadros/
+          retention-days: 1
       - name: Rodar a fila
         if: ${{ github.event.inputs.teste_video_url == '' }}
         env:
