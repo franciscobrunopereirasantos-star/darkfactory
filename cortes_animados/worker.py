@@ -907,12 +907,14 @@ def sinal_de_vida(job_id, parar):
 def main():
     inicio = time.time()
     feitos = 0
+    log("tipos:", ",".join(TIPOS))
     while time.time() - inicio < MAX_MIN * 60:
         try:
             r = api("pegar", {"tipos": TIPOS})
         except RuntimeError as er:  # site publicado ainda sem a C4: pede só os tipos que ele conhece
             if " 400" not in str(er):
                 raise
+            log("site sem a C4: pegando só os 3 tipos antigos")
             r = api("pegar", {"tipos": TIPOS[:3]})
         job = r.get("job")
         if not job:
