@@ -11,7 +11,9 @@ Saída: JSON com `duracao`, `correcoes`, `destaques` e `cenas`. O `montar.py` l�
 - Número falado vira `numero` gigante (contador) ou `barra` (porcentagem).
 - Frase de efeito vira `carimbo`, no máximo 1 a cada 15 s.
 - Coisa abstrata vira objeto: governo/república/STF = `predio` com rótulo; povo = `pessoas`; sistema = `engrenagem`; Pix/transferência = `celular`; imposto/nota = `nota`; dinheiro = `cedula`/`moeda`; risco = `alerta`; investigar = `lupa`; prazo = `calendario`/`relogio`.
-- Pessoa citada ("você", "o cara", "a diarista") = `boneco` com o humor da fala. O mesmo personagem mantém a mesma roupa no vídeo inteiro.
+- O objeto principal da história tem que aparecer (história de caranguejo = `caranguejo` e `balde`). `pessoas` é só para gente: nunca usar no lugar de bicho ou coisa. Se não existir ícone para o objeto, usar etiqueta ou número, não um ícone sem relação.
+- Carimbo e número não cobrem rótulo nem cabeça de boneco. No modo `pessoa`, nenhum elemento em cima do rosto.
+- Pessoa citada ("você", "o cara", "a diarista") = `boneco` com o humor da fala. O mesmo personagem mantém a mesma roupa no vídeo inteiro. A cor de `estilo.roupa` é sempre em hex (ex.: `#d6262b`), nunca o nome da cor.
 
 ## Área e tamanhos (tela 1080×1920)
 - O papel vai de y=0 a y≈1040. A etiqueta ocupa y 310–420. Os elementos ficam em y 470–880 e x 150–880 (à direita de 880 fica a barra de botões do TikTok).

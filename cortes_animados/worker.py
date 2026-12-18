@@ -294,6 +294,48 @@ def legenda_queimada(video, W, H, dur):
     return melhor
 
 
+NUM_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(%|[A-Za-zÀ-ÿ]+)?")
+
+
+def numeros_legenda(video, W, H, ini, dur, faixa=None):
+    """Números escritos na legenda já gravada (OCR com tesseract, 1 quadro/s), para conferir o número falado.
+    Devolve [{"t": s do corte, "valor": n, "unidade": palavra seguinte}] ou None sem tesseract.
+    Só números e a palavra logo depois: nenhum texto da legenda vai para o log."""
+    import shutil as _sh
+    if not _sh.which("tesseract"):
+        return None
+    if faixa:
+        y0, y1 = max(0, faixa[0] - .03), min(1, faixa[1] + .03)
+    elif W / H < .8:
+        y0, y1 = .42, .95
+    else:
+        y0, y1 = .6, .97
+    yy, hh = int(y0 * H) // 2 * 2, int((y1 - y0) * H) // 2 * 2
+    pasta = os.path.join(tempfile.mkdtemp(), "q")
+    os.makedirs(pasta)
+    sh("ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video, "-an", "-vf",
+       f"fps=1,crop={W}:{hh}:0:{yy},scale=1400:-2,format=gray", os.path.join(pasta, "%04d.png"))
+    lang = "por" if "por" in subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True).stdout.split() else "eng"
+    out = []
+    for i, f in enumerate(sorted(os.listdir(pasta))):
+        achados = []
+        for neg in (False, True):  # texto branco com contorno: tenta normal e invertido
+            img = os.path.join(pasta, f)
+            if neg:
+                img2 = img + ".n.png"
+                sh("ffmpeg", "-v", "error", "-y", "-i", img, "-vf", "negate", img2)
+                img = img2
+            r = subprocess.run(["tesseract", img, "stdout", "--psm", "6", "-l", lang], capture_output=True, text=True, errors="replace")
+            for m in NUM_RE.finditer(r.stdout or ""):
+                v = float(m.group(1).replace(".", "").replace(",", ".")) if "," in m.group(1) else float(m.group(1).replace(".", ""))
+                achados.append((v, (m.group(2) or "").lower()))
+        for v, u in dict.fromkeys(achados):
+            if not out or (out[-1]["valor"], out[-1]["unidade"]) != (v, u) or i - out[-1]["t"] > 3:
+                out.append({"t": float(i), "valor": int(v) if v == int(v) else v, "unidade": u})
+    _sh.rmtree(os.path.dirname(pasta), ignore_errors=True)
+    return out
+
+
 def job_preparar(job, tmp):
     e = job["entrada"]
     video = os.path.join(tmp, "original")
@@ -717,11 +759,13 @@ def job_cortar(job, tmp):
     fc = ";".join(partes) + ";" + "".join(f"[v{k}]" for k in range(k_seg)) + \
         f"concat=n={k_seg}:v=1:a=0,fps=30,subtitles={nome}.ass:fontsdir={FONTES.as_posix()}[vo]"
     open(os.path.join(tmp, nome + ".filtro.txt"), "w", encoding="utf-8").write(fc)
-    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video,
-                        "-/filter_complex", nome + ".filtro.txt", "-map", "[vo]", "-map", "0:a:0",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "8M", "-bufsize", "16M", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-b:a", "160k", "-af", "afade=t=in:d=0.04", "-movflags", "+faststart", nome + ".mp4"],
-                       cwd=tmp, capture_output=True, text=True, errors="replace")
+    resto = ["-map", "[vo]", "-map", "0:a:0",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "8M", "-bufsize", "16M", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "160k", "-af", "afade=t=in:d=0.04", "-movflags", "+faststart", nome + ".mp4"]
+    base = ["ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video]
+    r = subprocess.run(base + ["-/filter_complex", nome + ".filtro.txt"] + resto, cwd=tmp, capture_output=True, text=True, errors="replace")
+    if r.returncode and "filter_complex" in r.stderr:  # ffmpeg antigo (antes da 7)
+        r = subprocess.run(base + ["-filter_complex_script", nome + ".filtro.txt"] + resto, cwd=tmp, capture_output=True, text=True, errors="replace")
     if r.returncode:
         raise RuntimeError(f"ffmpeg falhou no corte: {r.stderr[-800:]}")
     mp4 = os.path.join(tmp, nome + ".mp4")
@@ -732,12 +776,21 @@ def job_cortar(job, tmp):
     w2, h2, d2 = sonda(mp4)
     if (w2, h2) != (LW, LH) or abs(d2 - dur) > .6:
         raise RuntimeError(f"corte saiu {w2}x{h2} com {d2:.1f}s; esperado {LW}x{LH} com {dur:.1f}s")
+    t0 = time.time()
+    try:
+        nums = numeros_legenda(video, W, H, ini, dur, (prep.get("legenda_queimada") or {}).get("faixa"))
+    except Exception as er:  # o OCR é só uma conferência extra: nunca derruba o corte
+        log(f"  {nome}: OCR dos números falhou ({type(er).__name__})")
+        nums = None
+    if nums is not None:
+        log(f"  {nome}: {len(nums)} número(s) na legenda gravada em {time.time() - t0:.0f}s")
     tipos = sorted({l["tipo"] for _, _, l in segs})
     apagados = sum(len(iv) > 0 for iv in pres)
     log(f"  {nome}: {mmss(ini)}–{mmss(fim)} ({dur:.0f} s), {len(segs)} plano(s) {tipos}, {ntroc} correção(ões), {apagados} selo(s) apagado(s)")
     return {
         "ini_real": round(ini, 2), "fim_real": round(fim, 2), "duracao_s": round(dur, 2),
         "enquadramentos": tipos, "planos": len(segs), "correcoes_aplicadas": ntroc, "selos_apagados": apagados,
+        "legenda_numeros": nums,
         "resultado_path": subir(job["id"], nome + ".mp4", mp4, "video/mp4"),
         "capa_path": subir(job["id"], nome + ".jpg", os.path.join(tmp, nome + ".jpg"), "image/jpeg"),
         "palavras_path": subir(job["id"], nome + "-palavras.json", fp, "application/json"),
@@ -745,10 +798,28 @@ def job_cortar(job, tmp):
 
 
 # ---------------------------------------------------------------- C4: corte animado (Papel recortado)
-def recorte_pessoa(lay, W, H, alvo_w, alvo_h):
-    """Retângulo da fonte com a proporção alvo, centrado na pessoa daquele plano (igual ao animar.py)."""
+def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None):
+    """Retângulo da fonte com a proporção alvo, centrado na pessoa daquele plano (igual ao animar.py).
+    Fonte em pé (ou mais estreita que o alvo): corta a altura em vez de achatar a imagem. Fica a parte de cima,
+    onde está o rosto (desce só se o rosto ficaria cortado), e a legenda já gravada, mais abaixo, sai do quadro.
+    Fonte deitada com legenda gravada na parte de baixo: fecha o quadro acima da legenda, se não perder mais de
+    metade da largura. Devolve (cw, ch, x, y, com_legenda): com_legenda = a legenda gravada ainda aparece."""
     ch = H
     cw = min(W, int(ch * alvo_w / alvo_h))
+    y = 0
+    topo_leg = faixa[0] * H if faixa else None
+    if cw == W:
+        ch = min(H, int(round(W * alvo_h / alvo_w)))
+        if cy is not None and cy * H > ch * .7:  # rosto baixo: desce o quadro, sem passar da legenda
+            y = cy * H - ch * .42
+            if topo_leg is not None:
+                y = min(y, topo_leg - ch)
+            y = int(max(0, min(y, H - ch)))
+    elif topo_leg is not None and topo_leg > .45 * H:
+        ch2 = int(topo_leg) - 4
+        cw2 = int(ch2 * alvo_w / alvo_h)
+        if cw2 >= .5 * W:
+            ch, cw = ch2, cw2
     if lay['tipo'] == 'um':
         cx = lay['cx'] * W
     elif lay['tipo'] == 'dois':
@@ -756,10 +827,19 @@ def recorte_pessoa(lay, W, H, alvo_w, alvo_h):
     else:
         cx = W / 2
     x = int(min(max(cx - cw / 2, 0), W - cw)) // 2 * 2
-    return cw // 2 * 2, ch // 2 * 2, x
+    y = y // 2 * 2
+    com_legenda = topo_leg is not None and y + ch > topo_leg + 2 and y < faixa[1] * H
+    return cw // 2 * 2, ch // 2 * 2, x, y, com_legenda
 
 
-def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, tmp):
+def rosto_cy(rost, a, b):
+    """Altura mediana (0-1) do rosto mais frequente entre a e b (segundos da fonte), ou None."""
+    gs = grupos_de_rosto([c for t, c in rost if a <= t < b])
+    return gs[0]['cy'] if gs else None
+
+
+def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, tmp, rost=None, faixa=None):
+    """Vídeo da pessoa no tamanho do modo. Devolve True se a legenda já gravada ainda aparece em algum plano."""
     pre, ent = [], '[0:v]'
     for k, ((x0, y0, x1, y1), iv) in enumerate(zip(sel, pres)):
         if not iv:
@@ -772,10 +852,12 @@ def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, 
         ent = f'[sl{k}]'
     n = len(segs)
     pre.append(f'{ent}split={n}' + ''.join(f'[e{k}]' for k in range(n)) if n > 1 else f'{ent}null[e0]')
-    partes = []
+    partes, leg_aparece = [], False
     for k, (a, b, lay) in enumerate(segs):
-        cw, ch, x = recorte_pessoa(lay, W, H, alvo_w, alvo_h)
-        partes.append(f'[e{k}]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,crop={cw}:{ch}:{x}:0,'
+        cy = rosto_cy(rost or [], ini + a, ini + b)
+        cw, ch, x, y, com_leg = recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy, faixa)
+        leg_aparece = leg_aparece or com_leg
+        partes.append(f'[e{k}]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,crop={cw}:{ch}:{x}:{y},'
                       f'scale={alvo_w}:{alvo_h},setsar=1[v{k}]')
     fc = ';'.join(pre + partes) + ';' + ''.join(f'[v{k}]' for k in range(n)) + f'concat=n={n}:v=1:a=0,fps=30[vo]'
     ff = os.path.join(tmp, os.path.basename(saida) + '.filtro.txt')
@@ -788,6 +870,7 @@ def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, 
         if 'filter_complex' not in str(er):
             raise
         sh('ffmpeg', '-v', 'error', '-y', '-ss', f'{ini:.3f}', '-t', f'{dur:.3f}', '-i', video, '-filter_complex_script', ff, *resto)
+    return leg_aparece
 
 
 def conferir_roteiro(rot, dur):
@@ -832,6 +915,8 @@ def renderizar(proj, saida):
 
 def job_montar_animado(job, tmp):
     import shutil
+    sys.path.insert(0, str(ANIMAR))
+    import layout
     e = job["entrada"]
     n = int(e["ordem"])
     nome = f"corte-{n:02d}-animado"
@@ -867,14 +952,21 @@ def job_montar_animado(job, tmp):
         open(os.path.join(proj, f), "w", encoding="utf-8").write(txt)
     t0 = time.time()
     # a pessoa começa onde a faixa da legenda termina (y=1140), para a faixa não cobrir a cabeça
-    video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1080, 780, os.path.join(ast, "pessoa-dividida.mp4"), tmp)
-    video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1000, 588, os.path.join(ast, "pessoa-quadro.mp4"), tmp)
+    faixa = (prep.get("legenda_queimada") or {}).get("faixa")
+    rost = prep.get("rostos") or []
+    leg_div = video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1080, 780, os.path.join(ast, "pessoa-dividida.mp4"), tmp, rost, faixa)
+    leg_qua = video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1000, 588, os.path.join(ast, "pessoa-quadro.mp4"), tmp, rost, faixa)
+    # duas legendas: onde a gravada ainda aparece (ou o pedido é "sem a nossa legenda"), a nossa sai nesse modo
+    sem_leg = [m for m, v in (("dividida", leg_div), ("pessoa", leg_qua)) if v or e.get("sem_legenda")]
     sh("ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video,
        "-vn", "-c:a", "aac", "-b:a", "192k", "-af", "afade=t=in:d=0.04", os.path.join(ast, "voz.m4a"))
     os.remove(video)
     log(f"  {nome}: pessoa e voz em {time.time() - t0:.0f}s")
     rot = {k: rot[k] for k in ("modos", "correcoes", "destaques", "cenas") if k in rot}
-    rot.update({"audio": "assets/voz.m4a", "duracao": dur, "palavras_arquivo": fpal,
+    rot, ajustes = layout.arrumar(rot)
+    if ajustes:
+        log(f"  {nome}: {len(ajustes)} ajuste(s) de sobreposição")
+    rot.update({"sem_legenda_modos": sem_leg,"audio": "assets/voz.m4a", "duracao": dur, "palavras_arquivo": fpal,
                 "videos": {"dividida": "assets/pessoa-dividida.mp4", "quadro": "assets/pessoa-quadro.mp4"}})
     rf = os.path.join(tmp, "roteiro-completo.json")
     json.dump(rot, open(rf, "w", encoding="utf-8"), ensure_ascii=False)
@@ -889,6 +981,7 @@ def job_montar_animado(job, tmp):
     sh("ffmpeg", "-v", "error", "-y", "-ss", str(min(3.0, dur / 2)), "-i", saida, "-frames:v", "1", "-vf", "scale=360:-2", capa)
     return {
         "duracao_s": round(d2, 2), "cenas": len(rot["cenas"]), "render_s": round(seg_render),
+        "ajustes_layout": ajustes, "sem_legenda_modos": sem_leg,
         "animado_path": subir(job["id"], nome + ".mp4", saida, "video/mp4"),
         "capa_animado_path": subir(job["id"], nome + ".jpg", capa, "image/jpeg"),
     }

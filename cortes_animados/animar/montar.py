@@ -3,6 +3,7 @@ com a fonte Archivo Black embutida (assets/) para o render sem tela no runner.
 Uso: python montar.py roteiro.json pasta_do_projeto"""
 import json, sys, html
 import kit
+from layout import sufixo
 
 rot = json.load(open(sys.argv[1], encoding="utf-8"))
 proj = sys.argv[2]
@@ -118,13 +119,17 @@ for ci, c in enumerate(rot["cenas"]):
             v = el["voa"]
             js.append(f'tl.fromTo("#{eid}",{{x:0,y:0}},{{x:{v["dx"]},y:{v["dy"]},duration:{v.get("dur",.7)},ease:"power2.in",repeat:{v.get("vezes",2)},repeatDelay:.15}},{v["t"]})')
     if c.get("numero"):
-        n = c["numero"]
+        n = dict(c["numero"])
+        n["sufixo"] = sufixo(n.get("sufixo", ""))
+        # a contagem termina antes da cena acabar; número pequeno (até 10) aparece direto, sem contar
+        n["dur"] = 0.05 if n["valor"] <= 10 else max(.2, min(n.get("dur", 1.2), fim - n["t"] - .5))
         html_el.append(f'<div id="{cid}-num" class="numero" style="top:{n.get("y",520)-110}px"><span id="{cid}-numv" style="font-size:{n.get("tam",190)}px">{n.get("prefixo","")}0{n.get("sufixo","")}</span></div>')
         js.append(f'tl.fromTo("#{cid}-num",{{scale:.2,opacity:0}},{{scale:1,opacity:1,duration:.35,ease:"back.out(2)"}},{n["t"]})')
         js.append(f'(function(){{const o={{v:0}};const el=document.getElementById("{cid}-numv");tl.fromTo(o,{{v:0}},{{v:{n["valor"]},duration:{n.get("dur",1.2)},ease:"power2.out",onUpdate:()=>{{el.textContent="{n.get("prefixo","")}"+Math.round(o.v).toLocaleString("pt-BR")+"{n.get("sufixo","")}"}}}},{n["t"]});}})()')
     if c.get("carimbo"):
         k = c["carimbo"]
-        html_el.append(f'<div id="{cid}-stamp" class="carimbo" data-layout-allow-occlusion data-layout-allow-overlap style="left:{k.get("x",540)}px;top:{k.get("y",560)}px"><span>{html.escape(k["texto"])}</span></div>')
+        kt = k.get("tam", 72); ke = kt / 72
+        html_el.append(f'<div id="{cid}-stamp" class="carimbo" data-layout-allow-occlusion data-layout-allow-overlap style="left:{k.get("x",540)}px;top:{k.get("y",560)}px;padding:{10*ke:.0f}px {36*ke:.0f}px;border-width:{12*ke:.0f}px"><span style="font-size:{kt}px">{html.escape(k["texto"])}</span></div>')
         js.append(f'tl.fromTo("#{cid}-stamp",{{xPercent:-50,yPercent:-50,scale:3,opacity:0,rotation:-4}},{{xPercent:-50,yPercent:-50,scale:1,opacity:1,rotation:-12,duration:.22,ease:"{CURVAS["impacto"]}"}},{k["t"]})')
         js.append(f'tl.fromTo("#{cid}-stamp",{{x:-8}},{{x:0,duration:.18,ease:"{CURVAS["susto"]}"}},{k["t"]+0.22})')
     html_el.append('</div>')
@@ -141,8 +146,11 @@ for p in pal:
     if len(grupo) == 3 or p[0].endswith((".", ",", "?", "!")):
         leg.append(grupo); grupo = []
 if grupo: leg.append(grupo)
+SEM_LEG = set(rot.get("sem_legenda_modos") or [])  # modos em que a legenda já gravada no vídeo aparece
 for gi, g in enumerate(leg):
     ini = g[0][1]; fim = leg[gi+1][0][1] if gi + 1 < len(leg) else min(DUR, g[-1][2] + .4)
+    if MODOS and modo_em(ini) in SEM_LEG:
+        continue
     spans = "".join(f'<span class="{"chave" if w[0].strip(".,?!").lower() in destaques else ""}">{html.escape(w[0].strip(".,").upper())}</span> ' for w in g)
     topo_lg = LEG_TOPO[modo_em(ini)] if MODOS else 960
     html_el.append(f'<div id="lg{gi}" class="clip legenda" data-start="{ini}" data-duration="{fim-ini:.2f}" data-track-index="3" style="top:{topo_lg}px;z-index:8"><div class="lg-in">{spans}</div></div>')

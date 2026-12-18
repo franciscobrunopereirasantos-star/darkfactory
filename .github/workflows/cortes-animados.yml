@@ -27,12 +27,15 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: cortes_animados/requirements.txt
-      - name: Instalar FFmpeg
+      - name: Instalar FFmpeg e Tesseract (OCR dos números da legenda gravada)
         timeout-minutes: 6
         run: |
           timeout 240 sudo apt-get update -qq || true
           timeout 240 sudo apt-get install -y -qq ffmpeg > /dev/null || timeout 120 sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
           ffmpeg -version | head -1
+          # opcional: sem tesseract o corte sai igual, só sem a conferência dos números
+          timeout 180 sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-por > /dev/null || true
+          tesseract --version 2>&1 | head -1 || true
       - name: Instalar dependências
         run: pip install -q -r cortes_animados/requirements.txt
       - uses: actions/setup-node@v4
@@ -58,6 +61,7 @@ jobs:
           for i, t in enumerate(["cortes_preparar", "transcricao_palavras"]):
               json.dump({"id": f"teste-{i}", "tipo": t, "entrada": {"video_url": u}}, open(f"/tmp/sim/jobs/{i}.json", "w"))
           PY
+          python cortes_animados/teste_qualidade.py
           CA_SIMULADO=/tmp/sim python cortes_animados/worker.py
           python - <<'PY'
           import json, os

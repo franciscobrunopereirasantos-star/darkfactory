@@ -119,7 +119,22 @@ def risco():
     return (f'<path class="tr1" d="M30 30 L170 170" stroke="#d6262b" stroke-width="26" stroke-linecap="round" fill="none" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1"/>'
             f'<path class="tr2" d="M170 30 L30 170" stroke="#d6262b" stroke-width="26" stroke-linecap="round" fill="none" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1"/>')
 
-ICONES = {f.__name__: f for f in [predio, pessoas, moeda, cedula, calendario, lupa, engrenagem, celular, casa, grafico, alerta, carro, cadeado, relogio, nota, castelo, aviao, coracao, coracao_partido, roda_gigante, hotel, bandeira_brasil, risco]}
+def caranguejo():
+    pernas = "".join(f'<path d="M{100-d*44} {118+i*13} Q{100-d*74} {106+i*17} {100-d*84} {136+i*17}" fill="none" stroke="{O}" stroke-width="16" stroke-linecap="round"/>'
+                     f'<path d="M{100-d*44} {118+i*13} Q{100-d*74} {106+i*17} {100-d*84} {136+i*17}" fill="none" stroke="#d6452b" stroke-width="7" stroke-linecap="round"/>' for d in (1, -1) for i in range(3))
+    garras = "".join(f'<g transform="translate({x} 0) scale({d} 1)"><path d="M52 104 Q26 92 30 66" fill="none" stroke="{O}" stroke-width="22" stroke-linecap="round"/>'
+                     f'<path d="M52 104 Q26 92 30 66" fill="none" stroke="#d6452b" stroke-width="11" stroke-linecap="round"/>'
+                     f'<path d="M30 72 Q2 60 12 26 L30 46 L44 20 Q62 54 30 72 Z" fill="#e8593a" {S}/></g>' for x, d in ((0, 1), (200, -1)))
+    return (f'{pernas}{garras}<path d="M82 88 V66 M118 88 V66" stroke="{O}" stroke-width="8" stroke-linecap="round"/>'
+            f'<ellipse cx="100" cy="122" rx="56" ry="40" fill="#e8593a" {S}/><circle cx="82" cy="62" r="12" fill="#fff" {S}/><circle cx="118" cy="62" r="12" fill="#fff" {S}/>'
+            f'<circle cx="83" cy="63" r="5" fill="{O}"/><circle cx="117" cy="63" r="5" fill="{O}"/><path d="M82 132 Q100 146 118 132" fill="none" stroke="{O}" stroke-width="6" stroke-linecap="round"/>')
+
+def balde():
+    return (f'<path d="M36 66 Q100 -30 164 66" fill="none" stroke="{O}" stroke-width="14"/><path d="M36 66 Q100 -30 164 66" fill="none" stroke="#9aa5b1" stroke-width="5"/>'
+            f'<path d="M28 66 H172 L152 186 H48 Z" fill="#3b7dd8" {S}/><ellipse cx="100" cy="66" rx="72" ry="17" fill="#2a5a9e" {S}/>'
+            f'<path d="M38 112 H162" stroke="#2a5a9e" stroke-width="9"/>')
+
+ICONES = {f.__name__: f for f in [predio, pessoas, moeda, cedula, calendario, lupa, engrenagem, celular, casa, grafico, alerta, carro, cadeado, relogio, nota, castelo, aviao, coracao, coracao_partido, roda_gigante, hotel, bandeira_brasil, risco, caranguejo, balde]}
 
 # ---------- bonecos montaveis ----------
 PELES = {"clara": "#f1c27d", "media": "#c68642", "escura": "#8d5524"}

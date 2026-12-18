@@ -35,3 +35,15 @@ O roteiro é escrito pela IA de texto no app; o robô só confere (ícones, temp
 Também na C4: o fim do corte para na última palavra que termina até o ponto pedido (+0,25 s), e o
 `cortes_preparar` avisa quando o vídeo já tem legenda gravada (`legenda_queimada`); com `sem_legenda: true`
 no `cortes_cortar`, o corte sai sem a nossa legenda.
+
+### Qualidade do animado (18/12)
+- Fonte em pé: o vídeo da pessoa corta a altura (proporção certa, sem achatar) e fica na parte de cima, onde está
+  o rosto; a legenda já gravada, mais abaixo, sai do quadro. Fonte deitada com legenda embaixo: o quadro fecha
+  acima da legenda. Se a legenda gravada ainda aparecer num modo, a nossa sai nesse modo (`sem_legenda_modos`).
+- `animar/layout.py`: antes de montar, confere por código a caixa de cada elemento (ícone, boneco com rótulo,
+  número, carimbo girado, etiqueta). Nada cobre rótulo, cabeça ou número; nada fica dentro do vídeo no modo
+  `pessoa`. Move o mínimo, depois diminui; se não couber, tira o menos importante. Volta em `ajustes_layout`.
+- Número com sufixo sai com espaço ("5 LITROS"). Ícones novos: `caranguejo`, `balde`.
+- `cortes_cortar` lê com OCR (tesseract) os números da legenda gravada no trecho e devolve `legenda_numeros`
+  (só número e unidade), para o app conferir o número falado antes do roteiro.
+- Testes sem fábrica: `python cortes_animados/teste_qualidade.py` (dados sintéticos).

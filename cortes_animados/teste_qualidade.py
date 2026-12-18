@@ -1,0 +1,103 @@
+"""Testes da C4 (qualidade), sem fábrica e sem chamada paga. Só dados sintéticos: nenhum vídeo ou fala de cliente.
+Uso: python cortes_animados/teste_qualidade.py  (precisa de ffmpeg; o teste de OCR pula sem tesseract)"""
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+AQUI = Path(__file__).resolve().parent
+sys.path.insert(0, str(AQUI))
+sys.path.insert(0, str(AQUI / "animar"))
+os.environ.setdefault("CA_SIMULADO", tempfile.mkdtemp())
+import worker  # noqa: E402
+import layout  # noqa: E402
+import kit  # noqa: E402
+
+falhas = []
+
+
+def confere(cond, msg):
+    print(("ok   " if cond else "FALHA ") + msg)
+    if not cond:
+        falhas.append(msg)
+
+
+# 1) recorte sem distorção: em pé e deitado, nos dois tamanhos do animado
+for (W, H) in ((576, 1024), (1080, 1920), (1920, 1080), (1280, 720)):
+    for (aw, ah) in ((1080, 780), (1000, 588)):
+        for lay in ({"tipo": "inteiro"}, {"tipo": "um", "cx": .3}):
+            cw, ch, x, y, _ = worker.recorte_pessoa(lay, W, H, aw, ah)
+            dist = abs((cw / ch) / (aw / ah) - 1)
+            confere(dist < .01 and 0 <= x <= W - cw and 0 <= y <= H - ch,
+                    f"recorte {W}x{H} -> {aw}x{ah} {lay['tipo']}: distorção {dist * 100:.2f}%")
+# em pé com legenda gravada a 70% da altura: o quadro termina antes dela, mesmo com o rosto baixo
+cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "inteiro"}, 576, 1024, 1080, 780, cy=.5, faixa=[.68, .74])
+confere(not com and y + ch <= .68 * 1024 + 2, f"em pé, rosto baixo e legenda a 68%: quadro y {y}..{y + ch}, legenda fora")
+# deitado com legenda embaixo: fecha o quadro acima da legenda sem distorcer
+cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "um", "cx": .5}, 1920, 1080, 1080, 780, faixa=[.82, .88])
+confere(not com and abs((cw / ch) / (1080 / 780) - 1) < .01, f"deitado com legenda a 82%: quadro {cw}x{ch}, legenda fora")
+
+# 2) vídeo real em pé passando pelo ffmpeg: o rosto (círculo) continua redondo
+tmp = tempfile.mkdtemp()
+fonte = os.path.join(tmp, "empe.mp4")
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=576x1024:d=2:r=30", "-vf",
+                "drawbox=x=188:y=150:w=200:h=200:c=black:t=fill", "-pix_fmt", "yuv420p", fonte], check=True)
+saida = os.path.join(tmp, "div.mp4")
+worker.video_pessoa(fonte, 576, 1024, 0, 2, [[0, 2, {"tipo": "inteiro"}]], [], [], 1080, 780, saida, tmp)
+q = os.path.join(tmp, "q.png")
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "1", "-i", saida, "-frames:v", "1", q], check=True)
+import cv2  # noqa: E402
+im = cv2.imread(q, cv2.IMREAD_GRAYSCALE)
+ys, xs = (im < 100).nonzero()
+razao = (xs.max() - xs.min() + 1) / (ys.max() - ys.min() + 1)
+confere(abs(razao - 1) < .02, f"quadrado da fonte em pé continua quadrado no modo dividida (razão {razao:.3f})")
+
+# 3) ícones novos
+for n in ("caranguejo", "balde"):
+    confere(n in kit.ICONES and kit.ICONES[n]().startswith("<"), f"ícone {n} no kit")
+
+# 4) roteiro simulado com os problemas do teste: carimbo sobre rótulo, ícone sobre o rosto no modo pessoa,
+#    ícone inexistente e número com sufixo grudado
+rot = {
+    "modos": [{"ini": 0, "fim": 6, "modo": "dividida"}, {"ini": 6, "fim": 12, "modo": "pessoa"}],
+    "cenas": [
+        {"ini": 0, "fim": 6, "etiqueta": {"texto": "A LIÇÃO"},
+         "carimbo": {"t": 2, "texto": "FRASE DE EFEITO", "x": 540, "y": 820},
+         "numero": {"t": 1, "valor": 5, "sufixo": "LITROS", "tam": 190, "y": 580},
+         "elementos": [{"tipo": "boneco", "x": 280, "y": 700, "tam": 280, "entra": .5, "rotulo": "PERSONAGEM A",
+                        "estilo": {"roupa": "#3b7dd8"}},
+                       {"tipo": "boneco", "x": 760, "y": 720, "tam": 240, "entra": 1, "rotulo": "PERSONAGEM B",
+                        "estilo": {"roupa": "#d6262b"}}]},
+        {"ini": 6, "fim": 12, "etiqueta": {"texto": "PRESTA ATENÇÃO"},
+         "elementos": [{"tipo": "icone", "nome": "alerta", "x": 300, "y": 680, "tam": 240, "entra": 7, "rotulo": "AVISO"},
+                       {"tipo": "icone", "nome": "caranguejo", "x": 540, "y": 480, "tam": 120, "entra": 8}]},
+    ]}
+antes = layout.conflitos(rot)
+confere(len(antes) >= 2, f"conflitos achados no roteiro simulado: {len(antes)}")
+novo, aj = layout.arrumar(rot)
+confere(layout.conflitos(novo) == [], f"sem conflito depois do conserto ({len(aj)} ajuste(s))")
+for a in aj:
+    print("     ", a)
+c2 = novo["cenas"][1]
+dentro = [e for e in c2["elementos"] if layout._cruza(layout.Item(e["tipo"], e, 0).caixas()[0], layout.QUADRO)]
+confere(not dentro, "modo pessoa: nenhum elemento dentro do quadro do vídeo")
+confere(novo["cenas"][0].get("carimbo") is not None, "cena 1: o carimbo ficou (movido, não tirado)")
+erros = worker.conferir_roteiro({"modos": rot["modos"], "cenas": [{"ini": 0, "fim": 3, "elementos": [
+    {"tipo": "icone", "nome": "polvo", "x": 500, "y": 600}]}]}, 12)
+confere(any("polvo" in e for e in erros), "ícone inexistente é recusado antes do render")
+confere(layout.sufixo("LITROS") == " LITROS" and layout.sufixo("MIN") == " MIN" and layout.sufixo("%") == "%",
+        "sufixo do número com espaço (5 LITROS, 20 MIN, 30%)")
+
+# 5) OCR do número na legenda gravada
+if shutil.which("tesseract"):
+    leg = os.path.join(tmp, "leg.mp4")
+    fonte_ttf = str(AQUI / "fontes" / "ArchivoBlack-Regular.ttf").replace(":", "\\:")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x406040:s=576x1024:d=4:r=30", "-vf",
+                    f"drawtext=fontfile='{fonte_ttf}':text='BALDE DE 5 LITROS':fontsize=40:fontcolor=white:"
+                    "borderw=4:bordercolor=black:x=(w-text_w)/2:y=720", "-pix_fmt", "yuv420p", leg], check=True)
+    nums = worker.numeros_legenda(leg, 576, 1024, 0, 4)
+    confere(any(n["valor"] == 5 and n["unidade"].startswith("litro") for n in nums or []),
+            f"OCR achou o 5 LITROS da legenda gravada ({len(nums or [])} leitura(s))")
+else:
+    print("pula OCR: sem tesseract")
+
+print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
+sys.exit(1 if falhas else 0)
