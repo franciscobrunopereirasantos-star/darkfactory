@@ -97,6 +97,12 @@ for (aw, ah) in ((1080, 780), (1000, 588)):
         confere(livre >= worker.RESPIRO * (r[1] - r[0]) * 1024 - 2, f"rosto {r} em {aw}x{ah}: {livre:.0f} px livres acima do cabelo")
 confere(worker.falta_em_cima((.30, .55), 1024) == 0 and worker.falta_em_cima((-.02, .44), 1024) > 0,
         "só completa em cima quando a gravação não tem espaço")
+# 4c) "sem a nossa legenda": no animado ela só sai onde a gravada aparece; nunca fica faixa vazia
+ms = worker.modos_sem_legenda
+confere(ms(False, False, True, [.79, .85]) == [], "pediu sem legenda, gravada fora do quadro: a nossa entra")
+confere(ms(True, False, False, [.79, .85]) == ["dividida"], "gravada aparece num modo: a nossa sai só nele")
+confere(ms(False, False, True, None) == ["dividida", "pessoa"], "pediu sem legenda e não há gravada: respeita")
+confere(ms(False, False, False, None) == [], "pedido normal: legenda em todos os modos")
 amostra = [[t / 2, [[.45, .23, .4, .32]]] for t in range(8)]
 alto = os.path.join(tmp, "alto.mp4")
 worker.video_pessoa(fonte, 576, 1024, 0, 2, [[0, 2, {"tipo": "inteiro"}]], [], [], 1000, 588, alto, tmp, amostra)

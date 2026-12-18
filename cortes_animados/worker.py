@@ -852,6 +852,13 @@ def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None):
     return cw // 2 * 2, ch // 2 * 2, x, y, com_legenda
 
 
+def modos_sem_legenda(leg_div, leg_qua, pediu_sem, faixa):
+    """Modos do animado em que a nossa legenda não entra: onde a gravada ainda aparece no quadro. Quem pede "sem a
+    nossa legenda" quer evitar duas; se a gravada existe mas ficou fora do quadro, a nossa entra (senão a faixa
+    sairia vazia). Sem legenda gravada medida, o pedido vale como está."""
+    return [m for m, v in (("dividida", leg_div), ("pessoa", leg_qua)) if v or (pediu_sem and not faixa)]
+
+
 def rosto_cy(rost, a, b):
     """Altura mediana (0-1) do rosto mais frequente entre a e b (segundos da fonte), ou None."""
     gs = grupos_de_rosto([c for t, c in rost if a <= t < b])
@@ -1010,8 +1017,7 @@ def job_montar_animado(job, tmp):
     rost = prep.get("rostos") or []
     leg_div = video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1080, 780, os.path.join(ast, "pessoa-dividida.mp4"), tmp, rost, faixa)
     leg_qua = video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1000, 588, os.path.join(ast, "pessoa-quadro.mp4"), tmp, rost, faixa)
-    # duas legendas: onde a gravada ainda aparece (ou o pedido é "sem a nossa legenda"), a nossa sai nesse modo
-    sem_leg = [m for m, v in (("dividida", leg_div), ("pessoa", leg_qua)) if v or e.get("sem_legenda")]
+    sem_leg = modos_sem_legenda(leg_div, leg_qua, e.get("sem_legenda"), faixa)
     sh("ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video,
        "-vn", "-c:a", "aac", "-b:a", "192k", "-af", "afade=t=in:d=0.04", os.path.join(ast, "voz.m4a"))
     os.remove(video)
