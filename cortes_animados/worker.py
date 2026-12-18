@@ -812,8 +812,8 @@ def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None):
         ch = min(H, int(round(W * alvo_h / alvo_w)))
         if cy is not None and cy * H > ch * .7:  # rosto baixo: desce o quadro, sem passar da legenda
             y = cy * H - ch * .42
-            if topo_leg is not None:
-                y = min(y, topo_leg - ch)
+            # sem a faixa medida, não desce além de 62% da altura (onde costuma começar a legenda gravada)
+            y = min(y, (topo_leg if topo_leg is not None else .62 * H) - ch)
             y = int(max(0, min(y, H - ch)))
     elif topo_leg is not None and topo_leg > .45 * H:
         ch2 = int(topo_leg) - 4
