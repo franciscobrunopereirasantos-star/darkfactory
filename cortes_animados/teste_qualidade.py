@@ -22,18 +22,18 @@ def confere(cond, msg):
 
 # 1) recorte sem distorção: em pé e deitado, nos dois tamanhos do animado
 for (W, H) in ((576, 1024), (1080, 1920), (1920, 1080), (1280, 720)):
-    for (aw, ah) in ((1080, 780), (1000, 588)):
+    for (aw, ah) in ((1080, 1152), (1000, 588)):
         for lay in ({"tipo": "inteiro"}, {"tipo": "um", "cx": .3}):
             cw, ch, x, y, _ = worker.recorte_pessoa(lay, W, H, aw, ah)
             dist = abs((cw / ch) / (aw / ah) - 1)
             confere(dist < .01 and 0 <= x <= W - cw and 0 <= y <= H - ch,
                     f"recorte {W}x{H} -> {aw}x{ah} {lay['tipo']}: distorção {dist * 100:.2f}%")
 # em pé com legenda gravada a 70% da altura: o quadro termina antes dela, mesmo com o rosto baixo
-cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "inteiro"}, 576, 1024, 1080, 780, cy=.5, faixa=[.68, .74])
+cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "inteiro"}, 576, 1024, 1080, 1152, cy=.5, faixa=[.68, .74])
 confere(not com and y + ch <= .68 * 1024 + 2, f"em pé, rosto baixo e legenda a 68%: quadro y {y}..{y + ch}, legenda fora")
 # deitado com legenda embaixo: fecha o quadro acima da legenda sem distorcer
-cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "um", "cx": .5}, 1920, 1080, 1080, 780, faixa=[.82, .88])
-confere(not com and abs((cw / ch) / (1080 / 780) - 1) < .01, f"deitado com legenda a 82%: quadro {cw}x{ch}, legenda fora")
+cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "um", "cx": .5}, 1920, 1080, 1080, 1152, faixa=[.82, .88])
+confere(not com and abs((cw / ch) / (1080 / 1152) - 1) < .01, f"deitado com legenda a 82%: quadro {cw}x{ch}, legenda fora")
 
 # 2) vídeo real em pé passando pelo ffmpeg: o rosto (círculo) continua redondo
 tmp = tempfile.mkdtemp()
@@ -41,7 +41,7 @@ fonte = os.path.join(tmp, "empe.mp4")
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=576x1024:d=2:r=30", "-vf",
                 "drawbox=x=188:y=150:w=200:h=200:c=black:t=fill", "-pix_fmt", "yuv420p", fonte], check=True)
 saida = os.path.join(tmp, "div.mp4")
-worker.video_pessoa(fonte, 576, 1024, 0, 2, [[0, 2, {"tipo": "inteiro"}]], [], [], 1080, 780, saida, tmp)
+worker.video_pessoa(fonte, 576, 1024, 0, 2, [[0, 2, {"tipo": "inteiro"}]], [], [], 1080, 1152, saida, tmp)
 q = os.path.join(tmp, "q.png")
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "1", "-i", saida, "-frames:v", "1", q], check=True)
 import cv2  # noqa: E402
@@ -86,8 +86,21 @@ confere(any("polvo" in e for e in erros), "ícone inexistente é recusado antes 
 confere(layout.sufixo("LITROS") == " LITROS" and layout.sufixo("MIN") == " MIN" and layout.sufixo("%") == "%",
         "sufixo do número com espaço (5 LITROS, 20 MIN, 30%)")
 
+# 4a) tela dividida em 60% pessoa e 40% animação: a cena compacta cabe na parte de cima
+import math  # noqa: E402
+confere(layout.PESSOA_TOPO + layout.PESSOA_ALT == 1920 and layout.PESSOA_ALT == .6 * 1920, "dividida: pessoa com 60% da tela")
+c1 = novo["cenas"][0]
+confere(c1.get("compacta") is True and not c2.get("compacta"), "só a cena da tela dividida é compacta")
+base = max(it.caixas()[0][3] for it in layout.pecas(novo, c1)[0])
+na_tela = layout.TOPO_COMPACTO + (base - layout.ETIQ_TOPO) * layout.ESCALA
+confere(na_tela <= layout.FUNDO["dividida"] + 1, f"cena compacta termina em y={na_tela:.0f}, acima da legenda")
+confere(layout.arrumar(novo)[0]["cenas"] == novo["cenas"], "arrumar de novo não muda nada")
+dois = {"tipo": "dois", "rostos": [{"cx": .2, "tam": .3}, {"cx": .8, "tam": .3}]}
+cw, ch, x, y, _ = worker.recorte_pessoa(dois, 1920, 1080, 1080, 1152)
+confere(x <= .2 * 1920 - 160 and x + cw >= .8 * 1920 + 160, f"duas pessoas longe: as duas no quadro ({cw}x{ch})")
+
 # 4b) rosto alto em vídeo em pé: queixo dentro do quadro nos dois modos; etiqueta comprida em uma linha
-for (aw, ah) in ((1080, 780), (1000, 588)):
+for (aw, ah) in ((1080, 1152), (1000, 588)):
     for r in ((.05, .42), (.30, .55), (.10, .30)):
         cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "inteiro"}, 576, 1024, aw, ah, cy=sum(r) / 2, faixa=[.79, .85], rosto=r)
         confere(y <= r[0] * 1024 + 2 and y + ch >= r[1] * 1024 - 2 and not com and 0 <= y <= 1024 - ch,
@@ -123,6 +136,32 @@ for txt in ("A LIÇÃO", "EXEMPLO DE ETIQUETA LONGA", "OUTRA ETIQUETA DE TESTE",
                 else layout._larg_txt(txt, f))
     larg = texto_px + .02 * f * len(txt) + 80
     confere(linhas == 1 and larg <= 1000, f"etiqueta '{txt}': letra {f}, {larg:.0f} px em uma linha")
+
+# 4d) legenda gravada x logotipo parado sobre fundo que se mexe
+ttf = str(AQUI / "fontes" / "ArchivoBlack-Regular.ttf").replace("\\", "/").replace(":", "\\:")
+falas = ["PRIMEIRA FALA AQUI", "OUTRA FRASE DIFERENTE", "MAIS UM TEXTO", "FIM DO EXEMPLO"]
+
+
+def video_texto(nome, legenda, cor, extra, logo=True):
+    f = [f"drawtext=fontfile='{ttf}':text='MARCA FIXA':fontsize=34:fontcolor=white:x=(w-text_w)/2:y=850"] if logo else []
+    for i, tx in enumerate(falas if legenda else []):
+        f.append(f"drawtext=fontfile='{ttf}':text='{tx}':fontsize=30:fontcolor={cor}:{extra}:x=(w-text_w)/2:y=500:enable='between(t,{i * 3},{i * 3 + 2.9})'")
+    arq = os.path.join(tmp, nome)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x406040:s=576x1024:d=12:r=10", "-vf",
+                    ",".join(["hue=H=t:b='sin(t)'"] + f), "-pix_fmt", "yuv420p", arq], check=True)
+    return (worker.legenda_queimada(arq, 576, 1024, 12) or {}).get("faixa")
+
+
+for cor, extra, nome in (("yellow", "borderw=3:bordercolor=black", "amarela"), ("white", "borderw=3:bordercolor=black", "branca"),
+                         ("black", "box=1:boxcolor=white:boxborderw=12", "escura em caixa branca")):
+    fx = video_texto("leg-teste.mp4", True, cor, extra)
+    confere(fx and .44 < fx[0] < .50 and .50 < fx[1] < .56, f"legenda {nome} achada no lugar certo, com logotipo na tela: {fx}")
+confere(video_texto("logo-teste.mp4", False, "", "") is None, "logotipo parado não é legenda")
+# quadro de 60% com legenda gravada no meio da tela: termina acima dela, sem distorcer e com a pessoa no centro
+cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "inteiro"}, 576, 1024, 1080, 1152, cy=.25, faixa=[.46, .54],
+                                          rosto=(.05, .42), cx_rosto=.6)
+confere(not com and y + ch <= .46 * 1024 and y + ch >= .42 * 1024 and x + cw <= 576 and abs(x + cw / 2 - .6 * 576) < 60,
+        f"legenda gravada no meio: quadro {cw}x{ch} em x {x}, sem a legenda")
 
 # 5) OCR do número na legenda gravada
 if shutil.which("tesseract"):

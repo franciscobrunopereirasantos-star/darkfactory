@@ -248,36 +248,45 @@ def selos(video, png):
     return [[round(a / SW, 4), round(b / SH, 4), round(c / SW, 4), round(d / SH, 4)] for a, b, c, d in caixas]
 
 
-def legenda_queimada(video, W, H, dur):
+def legenda_queimada(video, W, H, dur, ini=0):
+    """Legenda já gravada: letra clara ou, se não houver, letra escura numa caixa clara (ver _legenda_gravada)."""
+    return _legenda_gravada(video, W, H, dur, ini, False) or _legenda_gravada(video, W, H, dur, ini, True)
+
+
+def _legenda_gravada(video, W, H, dur, ini, escura):
     """Legenda já gravada no vídeo (repost): linhas de texto que aparecem na mesma faixa em muitos quadros
-    e mudam de conteúdo (logo/título parado não conta). Devolve {"faixa": [y0, y1] em fração, "frac": ...} ou None."""
+    e mudam de conteúdo. Logotipo ou título parado não conta, mesmo com o fundo mexendo atrás dele: o que se compara
+    entre quadros é o desenho das letras. Devolve {"faixa": [y0, y1] em fração, "frac": ...} ou None."""
     import cv2
     LW_, LH_ = 320, max(2, int(round(320 * H / W / 2)) * 2)
-    fps = min(1.0, 240 / max(dur, 1))
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", video, "-an", "-sn", "-vf",
-                          f"fps={fps:.4f},scale={LW_}:{LH_},format=gray", "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
-    caixas, quadros = [], []
+    fps = min(2.0 if dur < 100 else 1.0, 240 / max(dur, 1))
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video, "-an", "-sn", "-vf",
+                          f"fps={fps:.4f},scale={LW_}:{LH_}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    caixas, letras = [], []
+    kt = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))  # traço de letra é mais fino que isso
     kx = cv2.getStructuringElement(cv2.MORPH_RECT, (max(9, LW_ // 18), 3))
     while True:
-        b = p.stdout.read(LW_ * LH_)
-        if len(b) < LW_ * LH_:
+        b = p.stdout.read(LW_ * LH_ * 3)
+        if len(b) < LW_ * LH_ * 3:
             break
-        f = np.frombuffer(b, np.uint8).reshape(LH_, LW_)
-        quadros.append(f)
-        gx = cv2.convertScaleAbs(cv2.Sobel(f, cv2.CV_16S, 1, 0, ksize=3))
-        _, bw = cv2.threshold(gx, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, kx)
+        claro = np.frombuffer(b, np.uint8).reshape(LH_, LW_, 3).max(axis=2)  # amarelo conta tanto quanto branco
+        if escura:
+            traco = (cv2.morphologyEx(claro, cv2.MORPH_BLACKHAT, kt) > 90) & (cv2.morphologyEx(claro, cv2.MORPH_CLOSE, kt) > 190)
+        else:
+            traco = (cv2.morphologyEx(claro, cv2.MORPH_TOPHAT, kt) > 60) & (claro > 140)
+        traco = traco.astype(np.uint8)
+        bw = cv2.morphologyEx(traco, cv2.MORPH_CLOSE, kx)
         n, _, st, _ = cv2.connectedComponentsWithStats(bw)
         achadas = []
         for j in range(1, n):
             x, y, w, h, area = st[j]
-            cx = (x + w / 2) / LW_
-            if .15 * LW_ <= w <= .95 * LW_ and .02 * LH_ <= h <= .09 * LH_ and abs(cx - .5) < .2 and area > .45 * w * h \
-                    and .2 * LH_ < y + h / 2 < .97 * LH_:
+            if .12 * LW_ <= w <= .95 * LW_ and .012 * LH_ <= h <= .09 * LH_ and abs((x + w / 2) / LW_ - .5) < .2 \
+                    and area > .45 * w * h and .2 * LH_ < y + h / 2 < .97 * LH_:
                 achadas.append((y, y + h))
         caixas.append(achadas)
+        letras.append(traco.astype(bool))
     p.wait()
-    n = len(quadros)
+    n = len(letras)
     if n < 10:
         return None
     melhor = None
@@ -288,9 +297,15 @@ def legenda_queimada(video, W, H, dur):
         if frac < .25 or (melhor and frac <= melhor["frac"]):
             continue
         ya, yb = int(y0), int(y1)
-        dif = [np.abs(quadros[i][ya:yb].astype(np.int16) - quadros[j][ya:yb]).mean() for i, j in zip(com, com[1:])]
-        if dif and np.median(dif) > 6:  # o texto muda: é legenda, não selo parado
-            melhor = {"faixa": [round((c - 3) / 100, 2), round((c + 3) / 100, 2)], "frac": round(frac, 2)}
+        # letras iguais em quadros distantes = logotipo; diferentes = legenda
+        passo = max(1, len(com) // 4)
+        igual = [(letras[i][ya:yb] & letras[j][ya:yb]).sum() / max(1, (letras[i][ya:yb] | letras[j][ya:yb]).sum())
+                 for i, j in zip(com, com[passo:])]
+        if igual and np.median(igual) < .4:
+            # a altura de verdade das linhas (a legenda pode ter duas), e não só a faixa de busca
+            ys = [q for i in com for q in caixas[i] if y0 - .05 * LH_ <= (q[0] + q[1]) / 2 < y1 + .05 * LH_]
+            melhor = {"faixa": [round(max(0, float(np.percentile([q[0] for q in ys], 3)) / LH_ - .008), 3),
+                                round(min(1, float(np.percentile([q[1] for q in ys], 97)) / LH_ + .008), 3)], "frac": round(frac, 2)}
     return melhor
 
 
@@ -807,12 +822,12 @@ def falta_em_cima(rosto, H):
     return int(math.ceil(max(0, RESPIRO * (base - topo) - topo)))
 
 
-def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None):
+def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None, cx_rosto=None):
     """Retângulo da fonte com a proporção alvo, centrado na pessoa daquele plano (igual ao animar.py).
     Fonte em pé (ou mais estreita que o alvo): corta a altura em vez de achatar a imagem. Fica a parte de cima,
     onde está o rosto (desce só se o rosto ficaria cortado), e a legenda já gravada, mais abaixo, sai do quadro.
     Fonte deitada com legenda gravada na parte de baixo: fecha o quadro acima da legenda, se não perder mais de
-    metade da largura. Devolve (cw, ch, x, y, com_legenda): com_legenda = a legenda gravada ainda aparece.
+    metade da largura (ou de um quarto do quadro). Devolve (cw, ch, x, y, com_legenda): com_legenda = a legenda gravada ainda aparece.
     rosto = (topo, base) do rosto, 0-1: na fonte em pé o rosto aparece inteiro, com o queixo. Se ele for mais alto
     que o quadro, o recorte fica mais alto que a proporção alvo e o video_pessoa completa os lados com desfoque."""
     ch = H
@@ -821,6 +836,11 @@ def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None):
     topo_leg = faixa[0] * H if faixa else None
     if cw == W:
         ch = min(H, int(round(W * alvo_h / alvo_w)))
+        if topo_leg is not None and (not rosto or topo_leg >= min(H, rosto[1] * H)):
+            # o quadro alto passaria pela legenda gravada: aproxima um pouco e termina acima dela
+            alto = int(topo_leg) - 2 + (falta_em_cima(rosto, H) if rosto else 0)
+            if .6 * ch <= alto < ch:
+                ch, cw = alto, int(alto * alvo_w / alvo_h)
         if rosto:
             b = min(H, rosto[1] * H)
             falta = falta_em_cima(rosto, H)
@@ -838,14 +858,17 @@ def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None):
     elif topo_leg is not None and topo_leg > .45 * H:
         ch2 = int(topo_leg) - 4
         cw2 = int(ch2 * alvo_w / alvo_h)
-        if cw2 >= .5 * W:
+        if cw2 >= min(.5 * W, .75 * cw):
             ch, cw = ch2, cw2
     if lay['tipo'] == 'um':
         cx = lay['cx'] * W
     elif lay['tipo'] == 'dois':
+        # os dois rostos precisam caber: se não couberem, o quadro abre para os lados (video_pessoa completa em cima)
+        a, b = lay['rostos']
+        cw = min(W, max(cw, int((b['cx'] - a['cx']) * W + 1.6 * H * max(a['tam'], b['tam']))))
         cx = (lay['rostos'][0]['cx'] + lay['rostos'][1]['cx']) / 2 * W
     else:
-        cx = W / 2
+        cx = (cx_rosto if cx_rosto is not None else .5) * W
     x = int(min(max(cx - cw / 2, 0), W - cw)) // 2 * 2
     y = y // 2 * 2
     com_legenda = topo_leg is not None and y + ch > topo_leg + 2 and y < faixa[1] * H
@@ -857,6 +880,12 @@ def modos_sem_legenda(leg_div, leg_qua, pediu_sem, faixa):
     nossa legenda" quer evitar duas; se a gravada existe mas ficou fora do quadro, a nossa entra (senão a faixa
     sairia vazia). Sem legenda gravada medida, o pedido vale como está."""
     return [m for m, v in (("dividida", leg_div), ("pessoa", leg_qua)) if v or (pediu_sem and not faixa)]
+
+
+def rosto_cx(rost, a, b):
+    """Centro do maior rosto no trecho (0-1), para o quadro mais fechado não sair de cima da pessoa."""
+    xs = [max(cs, key=lambda c: c[3])[0] for t, cs in rost if a <= t < b and cs]
+    return float(np.median(xs)) if xs else None
 
 
 def rosto_cy(rost, a, b):
@@ -899,16 +928,19 @@ def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, 
     for k, (a, b, lay) in enumerate(segs):
         cy = rosto_cy(rost or [], ini + a, ini + b)
         caixa = rosto_caixa(rost or [], ini + a, ini + b)
-        cw, ch, x, y, com_leg = recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy, faixa, caixa)
-        falta = falta_em_cima(caixa, H) if caixa and cw >= W - 1 and y == 0 else 0
+        cw, ch, x, y, com_leg = recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy, faixa, caixa,
+                                                rosto_cx(rost or [], ini + a, ini + b))
+        em_pe = H * alvo_w / alvo_h >= W
+        falta = falta_em_cima(caixa, H) if caixa and em_pe and y == 0 else 0
         leg_aparece = leg_aparece or com_leg
         corte = f'[e{k}]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,crop={cw}:{ch}:{x}:{y}'
-        if falta or cw / ch < alvo_w / alvo_h * .98:
+        larga = cw / ch > alvo_w / alvo_h * 1.02  # duas pessoas longe uma da outra
+        if falta or larga or cw / ch < alvo_w / alvo_h * .98:
             # cabeça mais alta que o quadro ou sem respiro em cima: a pessoa inteira, encostada embaixo, sobre o
             # próprio fundo desfocado, com a borda de cima e as dos lados esfumadas para não aparecer a emenda
-            ph = int(alvo_h * ch / (ch + falta)) // 2 * 2
+            ph = int(alvo_w * ch / cw if larga else alvo_h * ch / (ch + falta)) // 2 * 2
             pw = min(alvo_w, int(round(cw * ph / ch))) // 2 * 2
-            fy, fx = (max(8, min(40, alvo_h - ph)) if falta else 0), (min(40, (alvo_w - pw) // 2) if pw < alvo_w - 2 else 0)
+            fy, fx = (max(8, min(40, alvo_h - ph)) if falta or larga else 0), (min(40, (alvo_w - pw) // 2) if pw < alvo_w - 2 else 0)
             alfa = '*'.join(([f'min(1,Y/{fy})'] if fy else []) + ([f'min(1,min(X,W-1-X)/{fx})'] if fx else [])) or '1'
             n_q = int((b - a) * 30) + 30
             partes.append(f'{corte},split[p{k}a][p{k}b];[p{k}a]scale={alvo_w}:{alvo_h}:force_original_aspect_ratio=increase,'
@@ -1012,10 +1044,11 @@ def job_montar_animado(job, tmp):
         txt = (ANIMAR / "modelo" / f).read_text(encoding="utf-8").replace("corte-disney", nome)
         open(os.path.join(proj, f), "w", encoding="utf-8").write(txt)
     t0 = time.time()
-    # a pessoa começa onde a faixa da legenda termina (y=1140), para a faixa não cobrir a cabeça
-    faixa = (prep.get("legenda_queimada") or {}).get("faixa")
+    # tela dividida: a pessoa ocupa 60% (layout.PESSOA_ALT) e começa onde a faixa da legenda termina
+    # medida de novo neste trecho: a do preparo pode ser antiga ou de outro plano
+    faixa = (legenda_queimada(video, W, H, dur, ini) or {}).get("faixa")
     rost = prep.get("rostos") or []
-    leg_div = video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1080, 780, os.path.join(ast, "pessoa-dividida.mp4"), tmp, rost, faixa)
+    leg_div = video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1080, layout.PESSOA_ALT, os.path.join(ast, "pessoa-dividida.mp4"), tmp, rost, faixa)
     leg_qua = video_pessoa(video, W, H, ini, dur, segs, sel, pres, 1000, 588, os.path.join(ast, "pessoa-quadro.mp4"), tmp, rost, faixa)
     sem_leg = modos_sem_legenda(leg_div, leg_qua, e.get("sem_legenda"), faixa)
     sh("ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video,

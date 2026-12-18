@@ -3,7 +3,7 @@ com a fonte Archivo Black embutida (assets/) para o render sem tela no runner.
 Uso: python montar.py roteiro.json pasta_do_projeto"""
 import json, sys, html
 import kit
-from layout import ETIQ_LARG, fonte_etiqueta, sufixo
+from layout import ESCALA, ETIQ_TOPO, LETRAS, PESSOA_ALT, PESSOA_TOPO, TOPO_COMPACTO, compactar, fonte_etiqueta, sufixo
 
 rot = json.load(open(sys.argv[1], encoding="utf-8"))
 proj = sys.argv[2]
@@ -30,8 +30,9 @@ rot["palavras"] = corrigir(rot["palavras"], rot.get("correcoes", []))
 TOPO = 1040  # altura da area da animacao
 # modos de tela: animacao (tela cheia), dividida (animacao em cima, pessoa embaixo), pessoa (pessoa num quadro de papel)
 MODOS = rot.get("modos")
-LEG_TOPO = {"dividida": 960, "animacao": 1530, "pessoa": 1290}
-FAIXA_TOPO = {"dividida": 910, "animacao": 1480, "pessoa": 1240}
+# na dividida a faixa termina onde a pessoa começa (40% da tela)
+LEG_TOPO = {"dividida": PESSOA_TOPO - 180, "animacao": 1530, "pessoa": 1290}
+FAIXA_TOPO = {"dividida": PESSOA_TOPO - 230, "animacao": 1480, "pessoa": 1240}
 def modo_em(t):
     for md in (MODOS or []):
         if md["ini"] <= t < md["fim"]: return md["modo"]
@@ -44,7 +45,7 @@ if MODOS:
         base = f'class="clip" data-start="{a}" data-duration="{d}"'
         if mo == "dividida":
             fundo.append(f'<video id="vd{mi}" {base} data-track-index="0" data-media-start="{a}" muted playsinline src="{v["dividida"]}" class="clip vdiv"></video>'.replace('class="clip" data-start', 'data-start'))
-            fundo.append(f'<img id="pp{mi}" {base} data-track-index="2" src="assets/papel-rasgado.png" alt="" style="position:absolute;left:0;top:0;width:1080px;height:1100px;z-index:2" />')
+            fundo.append(f'<img id="pp{mi}" {base} data-track-index="2" src="assets/papel-rasgado.png" alt="" style="position:absolute;left:0;top:{PESSOA_TOPO - 1140}px;width:1080px;height:1100px;z-index:2" />')
         else:
             fundo.append(f'<img id="pp{mi}" {base} data-track-index="2" src="assets/papel-cheio.jpg" alt="" style="position:absolute;left:0;top:0;width:1080px;height:1920px;z-index:2" />')
         if mo == "pessoa":
@@ -77,13 +78,15 @@ def svg_de(el):
 for ci, c in enumerate(rot["cenas"]):
     cid = f"c{ci}"
     ini, fim = c["ini"], c["fim"]
-    html_el.append(f'<div id="{cid}" class="clip cena" data-start="{ini}" data-duration="{fim-ini:.2f}" data-track-index="1">')
+    compactar(rot, c)
+    comp = bool(c.get("compacta"))
+    html_el.append(f'<div id="{cid}" class="clip cena{" compacta" if comp else ""}" data-start="{ini}" data-duration="{fim-ini:.2f}" data-track-index="1">')
     # etiqueta (fita preta)
     if c.get("etiqueta"):
         et = c["etiqueta"] if isinstance(c["etiqueta"], dict) else {"texto": c["etiqueta"]}
         sub = f'<div class="sub"><span>{html.escape(et["sub"])}</span></div>' if et.get("sub") else ""
-        ft, linhas = fonte_etiqueta(et["texto"])
-        html_el.append(f'<div id="{cid}-tag" class="tagbox"><div class="tag {et.get("cor","preta")}" style="max-width:{ETIQ_LARG}px;text-align:center;white-space:{"nowrap" if linhas == 1 else "normal"}"><span style="font-size:{ft}px">{html.escape(et["texto"])}</span></div>{sub}</div>')
+        ft, linhas = fonte_etiqueta(et["texto"], comp)
+        html_el.append(f'<div id="{cid}-tag" class="tagbox"><div class="tag {et.get("cor","preta")}" style="max-width:{LETRAS[comp][2]}px;text-align:center;white-space:{"nowrap" if linhas == 1 else "normal"}"><span style="font-size:{ft}px">{html.escape(et["texto"])}</span></div>{sub}</div>')
         if ini > 0:
             js.append(f'tl.fromTo("#{cid}-tag",{{x:-700,rotation:-8}},{{x:0,rotation:-3,duration:.45,ease:"back.out(1.6)"}},{ini+0.05})')
         else:
@@ -171,13 +174,15 @@ html,body{{width:1080px;height:1920px;overflow:hidden;background:#111}}
 #pessoa{{position:absolute;left:0;top:1140px;width:1080px;height:780px;object-fit:cover;background:linear-gradient(160deg,#3a3f47,#15181c);display:flex;align-items:center;justify-content:center;color:#9aa3ad;font:400 44px Oswald,sans-serif;letter-spacing:.1em}}
 #papel{{position:absolute;left:0;top:0;width:1080px;height:1100px}}
 .cena{{position:absolute;left:0;top:0;width:1080px;height:{TOPO if not MODOS else 1920}px;z-index:6}}
-.vdiv{{position:absolute;left:0;top:1140px;width:1080px;height:780px;object-fit:cover;z-index:1}}
+.cena.compacta{{transform-origin:540px 0;transform:translateY({TOPO_COMPACTO - ETIQ_TOPO * ESCALA:.2f}px) scale({ESCALA})}}
+.vdiv{{position:absolute;left:0;top:{PESSOA_TOPO}px;width:1080px;height:{PESSOA_ALT}px;object-fit:cover;z-index:1}}
 .vquad{{position:absolute;left:40px;top:568px;width:1000px;height:588px;object-fit:cover;transform:rotate(-1.5deg);z-index:4}}
 .el.risco{{filter:none}}
 .el{{position:absolute;filter:url(#adesivo)}}
 .mexe{{width:100%;height:100%}}
 .tagbox{{position:absolute;z-index:5;left:0;top:310px;width:1000px;display:flex;flex-direction:column;align-items:center;gap:10px}}
 .sub{{background:#1d1d1d;padding:8px 22px;transform:rotate(-1deg)}}.sub span{{color:#fff;font-size:30px}}
+.compacta .tagbox{{left:-120px;width:1240px}}.compacta .sub span,.compacta .rotulo span{{font-size:{LETRAS[True][3]}px}}
 .tag.vermelha{{background:#d6262b}}
 .rotulo{{position:absolute;left:50%;top:100%;transform:translate(-50%,6px) rotate(-2deg);background:#1d1d1d;padding:6px 18px;white-space:nowrap}}.rotulo.vermelha{{background:#d6262b}}.rotulo span{{color:#fff;font-size:30px}}
 .barra{{position:absolute;width:660px;height:100px;display:flex;align-items:center;gap:20px;transform-origin:left center}}.trilho{{flex:1;height:56px;border:6px solid #2a1f17;border-radius:30px;background:#fbf8f2;overflow:hidden;box-shadow:4px 7px 0 rgba(42,31,23,.25)}}.enche{{height:100%;width:0;background:#d6262b}}.pct{{font-size:72px;color:#d6262b;min-width:170px}}
