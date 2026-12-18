@@ -86,6 +86,33 @@ confere(any("polvo" in e for e in erros), "ícone inexistente é recusado antes 
 confere(layout.sufixo("LITROS") == " LITROS" and layout.sufixo("MIN") == " MIN" and layout.sufixo("%") == "%",
         "sufixo do número com espaço (5 LITROS, 20 MIN, 30%)")
 
+# 4b) rosto alto em vídeo em pé: queixo dentro do quadro nos dois modos; etiqueta comprida em uma linha
+for (aw, ah) in ((1080, 780), (1000, 588)):
+    for r in ((.05, .42), (.30, .55), (.10, .30)):
+        cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "inteiro"}, 576, 1024, aw, ah, cy=sum(r) / 2, faixa=[.79, .85], rosto=r)
+        confere(y <= r[0] * 1024 + 2 and y + ch >= r[1] * 1024 - 2 and not com and 0 <= y <= 1024 - ch,
+                f"rosto {r} em {aw}x{ah}: quadro y {y}..{y + ch} mostra o rosto inteiro")
+amostra = [[t / 2, [[.45, .23, .4, .32]]] for t in range(8)]
+alto = os.path.join(tmp, "alto.mp4")
+worker.video_pessoa(fonte, 576, 1024, 0, 2, [[0, 2, {"tipo": "inteiro"}]], [], [], 1000, 588, alto, tmp, amostra)
+confere(worker.sonda(alto)[:2] == (1000, 588), "rosto alto: vídeo sai no tamanho do quadro, com lados desfocados")
+subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "1", "-i", alto, "-frames:v", "1", q], check=True)
+im = cv2.imread(q, cv2.IMREAD_GRAYSCALE)
+ys, xs = (im < 60).nonzero()
+razao = (xs.max() - xs.min() + 1) / (ys.max() - ys.min() + 1)
+confere(abs(razao - 1) < .03, f"rosto alto: quadrado continua quadrado (razão {razao:.3f})")
+try:
+    from PIL import ImageFont
+except ImportError:
+    ImageFont = None
+    print("medida da letra pelo cálculo: sem Pillow")
+for txt in ("A LIÇÃO", "EXEMPLO DE ETIQUETA LONGA", "OUTRA ETIQUETA DE TESTE", "MMMMMMMM WWWWWWWW"):
+    f, linhas = layout.fonte_etiqueta(txt)
+    texto_px = (ImageFont.truetype(str(AQUI / "fontes" / "ArchivoBlack-Regular.ttf"), f).getlength(txt) if ImageFont
+                else layout._larg_txt(txt, f))
+    larg = texto_px + .02 * f * len(txt) + 80
+    confere(linhas == 1 and larg <= 1000, f"etiqueta '{txt}': letra {f}, {larg:.0f} px em uma linha")
+
 # 5) OCR do número na legenda gravada
 if shutil.which("tesseract"):
     leg = os.path.join(tmp, "leg.mp4")

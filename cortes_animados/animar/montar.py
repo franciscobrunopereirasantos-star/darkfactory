@@ -3,7 +3,7 @@ com a fonte Archivo Black embutida (assets/) para o render sem tela no runner.
 Uso: python montar.py roteiro.json pasta_do_projeto"""
 import json, sys, html
 import kit
-from layout import sufixo
+from layout import ETIQ_LARG, fonte_etiqueta, sufixo
 
 rot = json.load(open(sys.argv[1], encoding="utf-8"))
 proj = sys.argv[2]
@@ -82,7 +82,8 @@ for ci, c in enumerate(rot["cenas"]):
     if c.get("etiqueta"):
         et = c["etiqueta"] if isinstance(c["etiqueta"], dict) else {"texto": c["etiqueta"]}
         sub = f'<div class="sub"><span>{html.escape(et["sub"])}</span></div>' if et.get("sub") else ""
-        html_el.append(f'<div id="{cid}-tag" class="tagbox"><div class="tag {et.get("cor","preta")}"><span>{html.escape(et["texto"])}</span></div>{sub}</div>')
+        ft, linhas = fonte_etiqueta(et["texto"])
+        html_el.append(f'<div id="{cid}-tag" class="tagbox"><div class="tag {et.get("cor","preta")}" style="max-width:{ETIQ_LARG}px;text-align:center;white-space:{"nowrap" if linhas == 1 else "normal"}"><span style="font-size:{ft}px">{html.escape(et["texto"])}</span></div>{sub}</div>')
         if ini > 0:
             js.append(f'tl.fromTo("#{cid}-tag",{{x:-700,rotation:-8}},{{x:0,rotation:-3,duration:.45,ease:"back.out(1.6)"}},{ini+0.05})')
         else:

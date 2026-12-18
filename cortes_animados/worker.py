@@ -14,7 +14,7 @@
 # Uso: python cortes_animados/worker.py           (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
 #      CA_SIMULADO=<pasta> python ...              (teste local: jobs em <pasta>/jobs/*.json, saídas em <pasta>/saida)
 # Base: ferramentas do módulo no PC (cortar.py preparar). Nada de caminho local, chave ou custo aqui.
-import json, os, re, subprocess, sys, tempfile, threading, time, traceback, urllib.request, wave
+import json, math, os, re, subprocess, sys, tempfile, threading, time, traceback, urllib.request, wave
 from pathlib import Path
 
 import numpy as np
@@ -798,19 +798,27 @@ def job_cortar(job, tmp):
 
 
 # ---------------------------------------------------------------- C4: corte animado (Papel recortado)
-def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None):
+def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None):
     """Retângulo da fonte com a proporção alvo, centrado na pessoa daquele plano (igual ao animar.py).
     Fonte em pé (ou mais estreita que o alvo): corta a altura em vez de achatar a imagem. Fica a parte de cima,
     onde está o rosto (desce só se o rosto ficaria cortado), e a legenda já gravada, mais abaixo, sai do quadro.
     Fonte deitada com legenda gravada na parte de baixo: fecha o quadro acima da legenda, se não perder mais de
-    metade da largura. Devolve (cw, ch, x, y, com_legenda): com_legenda = a legenda gravada ainda aparece."""
+    metade da largura. Devolve (cw, ch, x, y, com_legenda): com_legenda = a legenda gravada ainda aparece.
+    rosto = (topo, base) do rosto, 0-1: na fonte em pé o rosto aparece inteiro, com o queixo. Se ele for mais alto
+    que o quadro, o recorte fica mais alto que a proporção alvo e o video_pessoa completa os lados com desfoque."""
     ch = H
     cw = min(W, int(ch * alvo_w / alvo_h))
     y = 0
     topo_leg = faixa[0] * H if faixa else None
     if cw == W:
         ch = min(H, int(round(W * alvo_h / alvo_w)))
-        if cy is not None and cy * H > ch * .7:  # rosto baixo: desce o quadro, sem passar da legenda
+        if rosto:
+            a, b = max(0, rosto[0] * H), min(H, rosto[1] * H)
+            lim = topo_leg if topo_leg is not None and topo_leg >= b else H
+            if b - a > ch:
+                ch = int(min(lim, math.ceil(b - a)))
+            y = int(max(0, min(math.ceil(b) - ch, lim - ch)))  # desce só o que falta para o queixo entrar
+        elif cy is not None and cy * H > ch * .7:  # rosto baixo: desce o quadro, sem passar da legenda
             y = cy * H - ch * .42
             # sem a faixa medida, não desce além de 62% da altura (onde costuma começar a legenda gravada)
             y = min(y, (topo_leg if topo_leg is not None else .62 * H) - ch)
@@ -838,6 +846,20 @@ def rosto_cy(rost, a, b):
     return gs[0]['cy'] if gs else None
 
 
+def rosto_caixa(rost, a, b):
+    """(topo, base) do rosto mais frequente entre a e b, 0-1, com folga para testa e queixo e para o balanço da cabeça."""
+    am = [c for t, c in rost if a <= t < b]
+    gs = grupos_de_rosto(am)
+    if not gs:
+        return None
+    cs = [c for q in am for c in q if abs(c[0] - gs[0]['cx']) <= .2 and c[3] >= .6 * gs[0]['tam']]
+    if not cs:
+        return None
+    topo = float(np.percentile([c[1] - .55 * c[3] for c in cs], 10))
+    base = float(np.percentile([c[1] + .60 * c[3] for c in cs], 90))
+    return max(0., topo), min(1., base)
+
+
 def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, tmp, rost=None, faixa=None):
     """Vídeo da pessoa no tamanho do modo. Devolve True se a legenda já gravada ainda aparece em algum plano."""
     pre, ent = [], '[0:v]'
@@ -855,10 +877,15 @@ def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, 
     partes, leg_aparece = [], False
     for k, (a, b, lay) in enumerate(segs):
         cy = rosto_cy(rost or [], ini + a, ini + b)
-        cw, ch, x, y, com_leg = recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy, faixa)
+        cw, ch, x, y, com_leg = recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy, faixa, rosto_caixa(rost or [], ini + a, ini + b))
         leg_aparece = leg_aparece or com_leg
-        partes.append(f'[e{k}]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,crop={cw}:{ch}:{x}:{y},'
-                      f'scale={alvo_w}:{alvo_h},setsar=1[v{k}]')
+        corte = f'[e{k}]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,crop={cw}:{ch}:{x}:{y}'
+        if cw / ch < alvo_w / alvo_h * .98:  # rosto mais alto que o quadro: inteiro no meio, lados desfocados
+            partes.append(f'{corte},split[p{k}a][p{k}b];[p{k}a]scale={alvo_w}:{alvo_h}:force_original_aspect_ratio=increase,'
+                          f'crop={alvo_w}:{alvo_h},boxblur=24:2,eq=brightness=-0.08[p{k}f];[p{k}b]scale=-2:{alvo_h}[p{k}g];'
+                          f'[p{k}f][p{k}g]overlay=(W-w)/2:0,setsar=1[v{k}]')
+        else:
+            partes.append(f'{corte},scale={alvo_w}:{alvo_h},setsar=1[v{k}]')
     fc = ';'.join(pre + partes) + ';' + ''.join(f'[v{k}]' for k in range(n)) + f'concat=n={n}:v=1:a=0,fps=30[vo]'
     ff = os.path.join(tmp, os.path.basename(saida) + '.filtro.txt')
     open(ff, 'w', encoding='utf-8').write(fc)

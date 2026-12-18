@@ -23,6 +23,18 @@ def _larg_txt(txt, fonte):
     return sum((.3 if ch == " " else .74) for ch in str(txt)) * fonte
 
 
+ETIQ_FONTE, ETIQ_MIN, ETIQ_LARG = 54, 34, 940  # etiqueta: letra normal, menor letra e largura máxima (com margem)
+
+
+def fonte_etiqueta(texto):
+    """(tamanho da letra, linhas): diminui a letra até caber em uma linha; só quebra se nem a menor couber."""
+    em = _larg_txt(texto, 1) + .02 * len(str(texto))
+    f = int(min(ETIQ_FONTE, (ETIQ_LARG - 80) / max(em, .01)))
+    if f >= ETIQ_MIN:
+        return f, 1
+    return ETIQ_MIN, math.ceil(em * ETIQ_MIN / ((ETIQ_LARG - 80) * .85))
+
+
 class Giro:
     """Retângulo girado (o carimbo): centro, largura, altura e ângulo em graus (positivo = horário, como no CSS)."""
 
@@ -84,8 +96,9 @@ def caixa_etiqueta(c):
     if not c.get("etiqueta"):
         return None
     et = c["etiqueta"] if isinstance(c["etiqueta"], dict) else {"texto": c["etiqueta"]}
-    w = min(1000, _larg_txt(et["texto"], 54) + 80)
-    fundo = ETIQ_TOPO + 92 + (70 if et.get("sub") else 0)
+    fonte, linhas = fonte_etiqueta(et["texto"])
+    w = min(ETIQ_LARG, _larg_txt(et["texto"], fonte) + 80) if linhas == 1 else ETIQ_LARG
+    fundo = ETIQ_TOPO + 92 + math.ceil((linhas - 1) * fonte * 1.2) + (70 if et.get("sub") else 0)
     return (500 - w / 2, ETIQ_TOPO, 500 + w / 2, fundo)
 
 
