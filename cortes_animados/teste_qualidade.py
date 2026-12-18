@@ -92,6 +92,11 @@ for (aw, ah) in ((1080, 780), (1000, 588)):
         cw, ch, x, y, com = worker.recorte_pessoa({"tipo": "inteiro"}, 576, 1024, aw, ah, cy=sum(r) / 2, faixa=[.79, .85], rosto=r)
         confere(y <= r[0] * 1024 + 2 and y + ch >= r[1] * 1024 - 2 and not com and 0 <= y <= 1024 - ch,
                 f"rosto {r} em {aw}x{ah}: quadro y {y}..{y + ch} mostra o rosto inteiro")
+        falta = worker.falta_em_cima(r, 1024)
+        livre = r[0] * 1024 - y + falta  # espaço acima do cabelo, contando o fundo desfocado
+        confere(livre >= worker.RESPIRO * (r[1] - r[0]) * 1024 - 2, f"rosto {r} em {aw}x{ah}: {livre:.0f} px livres acima do cabelo")
+confere(worker.falta_em_cima((.30, .55), 1024) == 0 and worker.falta_em_cima((-.02, .44), 1024) > 0,
+        "só completa em cima quando a gravação não tem espaço")
 amostra = [[t / 2, [[.45, .23, .4, .32]]] for t in range(8)]
 alto = os.path.join(tmp, "alto.mp4")
 worker.video_pessoa(fonte, 576, 1024, 0, 2, [[0, 2, {"tipo": "inteiro"}]], [], [], 1000, 588, alto, tmp, amostra)

@@ -798,6 +798,15 @@ def job_cortar(job, tmp):
 
 
 # ---------------------------------------------------------------- C4: corte animado (Papel recortado)
+RESPIRO = .07  # espaço acima do cabelo, em fração da altura do cabelo ao queixo
+
+
+def falta_em_cima(rosto, H):
+    """Pixels de respiro acima do cabelo que a gravação não tem (cabelo quase no topo do quadro)."""
+    topo, base = rosto[0] * H, min(H, rosto[1] * H)
+    return int(math.ceil(max(0, RESPIRO * (base - topo) - topo)))
+
+
 def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None):
     """Retângulo da fonte com a proporção alvo, centrado na pessoa daquele plano (igual ao animar.py).
     Fonte em pé (ou mais estreita que o alvo): corta a altura em vez de achatar a imagem. Fica a parte de cima,
@@ -813,7 +822,10 @@ def recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy=None, faixa=None, rosto=None):
     if cw == W:
         ch = min(H, int(round(W * alvo_h / alvo_w)))
         if rosto:
-            a, b = max(0, rosto[0] * H), min(H, rosto[1] * H)
+            b = min(H, rosto[1] * H)
+            falta = falta_em_cima(rosto, H)
+            a = max(0, rosto[0] * H - RESPIRO * (b - rosto[0] * H))  # cabelo inteiro e um respiro acima dele
+            ch = max(1, ch - falta)  # o que falta em cima entra como fundo desfocado (video_pessoa)
             lim = topo_leg if topo_leg is not None and topo_leg >= b else H
             if b - a > ch:
                 ch = int(min(lim, math.ceil(b - a)))
@@ -847,7 +859,9 @@ def rosto_cy(rost, a, b):
 
 
 def rosto_caixa(rost, a, b):
-    """(topo, base) do rosto mais frequente entre a e b, 0-1, com folga para testa e queixo e para o balanço da cabeça."""
+    """(topo, base) da cabeça mais frequente entre a e b, 0-1: do alto do cabelo ao queixo, com folga para o balanço.
+    O detector marca só o rosto (da testa ao queixo); o cabelo sobe mais uns 18% da altura dele. O topo pode dar
+    um pouco menos que 0 quando o cabelo encosta na borda da gravação."""
     am = [c for t, c in rost if a <= t < b]
     gs = grupos_de_rosto(am)
     if not gs:
@@ -855,9 +869,9 @@ def rosto_caixa(rost, a, b):
     cs = [c for q in am for c in q if abs(c[0] - gs[0]['cx']) <= .2 and c[3] >= .6 * gs[0]['tam']]
     if not cs:
         return None
-    topo = float(np.percentile([c[1] - .55 * c[3] for c in cs], 10))
+    topo = float(np.percentile([c[1] - .68 * c[3] for c in cs], 10))
     base = float(np.percentile([c[1] + .60 * c[3] for c in cs], 90))
-    return max(0., topo), min(1., base)
+    return max(-.1, topo), min(1., base)
 
 
 def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, tmp, rost=None, faixa=None):
@@ -877,13 +891,26 @@ def video_pessoa(video, W, H, ini, dur, segs, sel, pres, alvo_w, alvo_h, saida, 
     partes, leg_aparece = [], False
     for k, (a, b, lay) in enumerate(segs):
         cy = rosto_cy(rost or [], ini + a, ini + b)
-        cw, ch, x, y, com_leg = recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy, faixa, rosto_caixa(rost or [], ini + a, ini + b))
+        caixa = rosto_caixa(rost or [], ini + a, ini + b)
+        cw, ch, x, y, com_leg = recorte_pessoa(lay, W, H, alvo_w, alvo_h, cy, faixa, caixa)
+        falta = falta_em_cima(caixa, H) if caixa and cw >= W - 1 and y == 0 else 0
         leg_aparece = leg_aparece or com_leg
         corte = f'[e{k}]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS,crop={cw}:{ch}:{x}:{y}'
-        if cw / ch < alvo_w / alvo_h * .98:  # rosto mais alto que o quadro: inteiro no meio, lados desfocados
+        if falta or cw / ch < alvo_w / alvo_h * .98:
+            # cabeça mais alta que o quadro ou sem respiro em cima: a pessoa inteira, encostada embaixo, sobre o
+            # próprio fundo desfocado, com a borda de cima e as dos lados esfumadas para não aparecer a emenda
+            ph = int(alvo_h * ch / (ch + falta)) // 2 * 2
+            pw = min(alvo_w, int(round(cw * ph / ch))) // 2 * 2
+            fy, fx = (max(8, min(40, alvo_h - ph)) if falta else 0), (min(40, (alvo_w - pw) // 2) if pw < alvo_w - 2 else 0)
+            alfa = '*'.join(([f'min(1,Y/{fy})'] if fy else []) + ([f'min(1,min(X,W-1-X)/{fx})'] if fx else [])) or '1'
+            n_q = int((b - a) * 30) + 30
             partes.append(f'{corte},split[p{k}a][p{k}b];[p{k}a]scale={alvo_w}:{alvo_h}:force_original_aspect_ratio=increase,'
-                          f'crop={alvo_w}:{alvo_h},boxblur=24:2,eq=brightness=-0.08[p{k}f];[p{k}b]scale=-2:{alvo_h}[p{k}g];'
-                          f'[p{k}f][p{k}g]overlay=(W-w)/2:0,setsar=1[v{k}]')
+                          f'crop={alvo_w}:{alvo_h},boxblur=24:2,eq=brightness=-0.08[p{k}f];'
+                          f'[p{k}b]scale={pw}:{ph},format=yuva420p[p{k}g];'
+                          f"color=black:s={pw}x{ph}:r=30:d=0.04,format=gray,geq=lum='255*{alfa}',"
+                          f'loop=loop={n_q}:size=1,setpts=N/30/TB[p{k}m];'
+                          f'[p{k}g][p{k}m]alphamerge[p{k}h];'
+                          f'[p{k}f][p{k}h]overlay=(W-w)/2:H-h,format=yuv420p,setsar=1[v{k}]')
         else:
             partes.append(f'{corte},scale={alvo_w}:{alvo_h},setsar=1[v{k}]')
     fc = ';'.join(pre + partes) + ';' + ''.join(f'[v{k}]' for k in range(n)) + f'concat=n={n}:v=1:a=0,fps=30[vo]'
