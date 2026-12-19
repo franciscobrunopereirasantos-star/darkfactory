@@ -54,6 +54,9 @@ confere(abs(razao - 1) < .02, f"quadrado da fonte em pé continua quadrado no mo
 for n in ("caranguejo", "balde"):
     confere(n in kit.ICONES and kit.ICONES[n]().startswith("<"), f"ícone {n} no kit")
 
+for txt, cai in (("BOLSA CAIU", True), ("RECESSÃO", True), ("BOLSA SUBIU", False), ("CAIXA", False), (None, False)):
+    confere(kit.fala_de_queda(txt) is cai, f"gráfico com rótulo {txt}: {'descendo' if cai else 'subindo'}")
+
 # 4) roteiro simulado com os problemas do teste: carimbo sobre rótulo, ícone sobre o rosto no modo pessoa,
 #    ícone inexistente e número com sufixo grudado
 rot = {

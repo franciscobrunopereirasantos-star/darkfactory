@@ -73,7 +73,8 @@ CURVAS = {
 def svg_de(el):
     if el["tipo"] == "boneco":
         return f'<svg viewBox="0 0 200 300" width="100%" height="100%">{kit.boneco(**el.get("estilo", {}))}</svg>'
-    return f'<svg viewBox="0 0 200 200" width="100%" height="100%">{kit.ICONES[el["nome"]]()}</svg>'
+    icone = kit.grafico_caindo if el["nome"] == "grafico" and kit.fala_de_queda(el.get("rotulo")) else kit.ICONES[el["nome"]]
+    return f'<svg viewBox="0 0 200 200" width="100%" height="100%">{icone()}</svg>'
 
 for ci, c in enumerate(rot["cenas"]):
     cid = f"c{ci}"
@@ -108,6 +109,8 @@ for ci, c in enumerate(rot["cenas"]):
         if el.get("nome") == "risco":
             js.append(f'tl.fromTo("#{eid} .tr1",{{strokeDashoffset:1,opacity:0}},{{strokeDashoffset:0,opacity:1,duration:.16,ease:"power2.in"}},{t})')
             js.append(f'tl.fromTo("#{eid} .tr2",{{strokeDashoffset:1,opacity:0}},{{strokeDashoffset:0,opacity:1,duration:.16,ease:"power2.in"}},{t+0.18})')
+            if el.get("rotulo"):  # o rótulo entra junto com o risco, e não no começo da cena
+                js.append(f'tl.fromTo("#{eid} .rotulo",{{opacity:0}},{{opacity:1,duration:.2,ease:"power2.out"}},{t})')
             continue
         if el.get("ja_visivel"):
             pass

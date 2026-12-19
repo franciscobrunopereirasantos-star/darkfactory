@@ -1,6 +1,7 @@
 """Kit visual "Papel recortado": icones e bonecos em SVG (desenhados em codigo).
 Cada funcao devolve o conteudo interno de um <svg viewBox="0 0 200 200"> (bonecos: 0 0 200 300)."""
 import math
+import re
 O = "#2a1f17"   # contorno
 S = f'stroke="{O}" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"'
 
@@ -58,6 +59,15 @@ def grafico():
     barras = "".join(f'<rect x="{30+i*38}" y="{170-h}" width="28" height="{h}" fill="{c}" {S}/>' for i, (h, c) in enumerate([(40, "#9aa5b1"), (66, "#9aa5b1"), (92, "#3b7dd8"), (130, "#2e9e5b")]))
     return (f'{barras}<path d="M24 120 L72 96 L110 104 L170 38" fill="none" stroke="#e2574c" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>'
             f'<path d="M146 34 L176 32 L172 62" fill="none" stroke="#e2574c" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>')
+
+def grafico_caindo():
+    """Barras e seta descendo: usado sozinho quando o rótulo do gráfico fala de queda."""
+    barras = "".join(f'<rect x="{30+i*38}" y="{170-h}" width="28" height="{h}" fill="{c}" {S}/>' for i, (h, c) in enumerate([(130, "#9aa5b1"), (92, "#9aa5b1"), (66, "#3b7dd8"), (40, "#d6262b")]))
+    return (f'{barras}<path d="M24 24 L72 58 L110 72 L170 124" fill="none" stroke="#e2574c" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<path d="M144 128 L174 128 L172 98" fill="none" stroke="#e2574c" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>')
+
+def fala_de_queda(rotulo):
+    return bool(re.search(r"\b(cai|caiu|caem|cair|caindo|queda|quedas|recess[aã]o|crise|preju[ií]zos?|fal[eê]ncia|bancarrota)\b|\b(despenc|desab)", (rotulo or "").lower()))
 
 def alerta():
     return (f'<path d="M100 18 L186 174 H14 Z" fill="#f2b632" {S}/><rect x="91" y="70" width="18" height="58" rx="8" fill="{O}"/><circle cx="100" cy="150" r="11" fill="{O}"/>')
