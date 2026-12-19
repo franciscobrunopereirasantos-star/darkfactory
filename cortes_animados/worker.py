@@ -312,42 +312,103 @@ def _legenda_gravada(video, W, H, dur, ini, escura):
 NUM_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(%|[A-Za-zÀ-ÿ]+)?")
 
 
+UNIDADE_RE = re.compile(r"^(%|[a-zà-ÿ]{2,})$")
+
+
+def _ler_tesseract(img_path, lang):
+    r = subprocess.run(["tesseract", img_path, "stdout", "--psm", "6", "-l", lang], capture_output=True, text=True, errors="replace")
+    achados = []
+    for m in NUM_RE.finditer(r.stdout or ""):
+        t = m.group(1)
+        v = float(t.replace(".", "").replace(",", ".")) if "," in t else float(t.replace(".", ""))
+        u = (m.group(2) or "").lower()
+        achados.append((int(v) if v == int(v) else v, u if UNIDADE_RE.match(u) else ""))
+    return achados
+
+
+def _variantes_ocr(rgb, claro, kt):
+    """Imagens para o tesseract (letra preta em fundo branco): o miolo das letras com contorno escuro (o estilo mais
+    comum de legenda gravada, inclusive letra amarela em fundo amarelo), letra clara isolada, letra escura em caixa
+    clara e o cinza puro."""
+    import cv2
+    escuro = (claro < 60).astype(np.uint8) * 255
+    if .004 < escuro.mean() / 255 < .6:
+        miolo = 255 - escuro  # o que não é contorno; tira o que encosta na borda: sobra o miolo cercado pelo contorno
+        h, w = miolo.shape
+        mask = np.zeros((h + 2, w + 2), np.uint8)
+        for x in range(0, w, 5):
+            for y in (0, h - 1):
+                if miolo[y, x]:
+                    cv2.floodFill(miolo, mask, (x, y), 0)
+        for y in range(0, h, 5):
+            for x in (0, w - 1):
+                if miolo[y, x]:
+                    cv2.floodFill(miolo, mask, (x, y), 0)
+        if miolo.mean() / 255 > .003:
+            yield "m", 255 - miolo
+    clara = (cv2.morphologyEx(claro, cv2.MORPH_TOPHAT, kt) > 60) & (claro > 150)
+    if clara.mean() > .004:
+        yield "c", np.where(clara, 0, 255).astype(np.uint8)
+    esc = (cv2.morphologyEx(claro, cv2.MORPH_BLACKHAT, kt) > 90) & (cv2.morphologyEx(claro, cv2.MORPH_CLOSE, kt) > 190)
+    if esc.mean() > .004:
+        yield "e", np.where(esc, 0, 255).astype(np.uint8)
+    yield "g", cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+
 def numeros_legenda(video, W, H, ini, dur, faixa=None):
-    """Números escritos na legenda já gravada (OCR com tesseract, 1 quadro/s), para conferir o número falado.
-    Devolve [{"t": s do corte, "valor": n, "unidade": palavra seguinte}] ou None sem tesseract.
+    """Números escritos na legenda já gravada (OCR com tesseract), para conferir o número falado.
+    Lê só a faixa da legenda (medida no próprio trecho quando o preparar não mediu), 3 quadros/s, com a letra isolada
+    (texto claro com contorno, ou texto escuro em caixa clara) e ampliada. Uma leitura só vale se o mesmo número com a
+    mesma unidade aparecer em 2 quadros seguidos. Devolve [{"t", "valor", "unidade"}] ou None sem tesseract.
     Só números e a palavra logo depois: nenhum texto da legenda vai para o log."""
     import shutil as _sh
+    import cv2
     if not _sh.which("tesseract"):
         return None
+    if not faixa:
+        faixa = (legenda_queimada(video, W, H, dur, ini) or {}).get("faixa")
     if faixa:
-        y0, y1 = max(0, faixa[0] - .03), min(1, faixa[1] + .03)
+        y0, y1 = max(0, faixa[0] - .015), min(1, faixa[1] + .015)
     elif W / H < .8:
         y0, y1 = .42, .95
     else:
         y0, y1 = .6, .97
-    yy, hh = int(y0 * H) // 2 * 2, int((y1 - y0) * H) // 2 * 2
-    pasta = os.path.join(tempfile.mkdtemp(), "q")
-    os.makedirs(pasta)
-    sh("ffmpeg", "-v", "error", "-y", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video, "-an", "-vf",
-       f"fps=1,crop={W}:{hh}:0:{yy},scale=1400:-2,format=gray", os.path.join(pasta, "%04d.png"))
+    yy, hh = int(y0 * H) // 2 * 2, max(8, int((y1 - y0) * H) // 2 * 2)
+    LW_ = 1200
+    LH_ = max(8, int(round(LW_ * hh / W / 2)) * 2)
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{ini:.3f}", "-t", f"{dur:.3f}", "-i", video, "-an", "-sn", "-vf",
+                          f"fps=3,crop={W}:{hh}:0:{yy},scale={LW_}:{LH_}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                         stdout=subprocess.PIPE)
     lang = "por" if "por" in subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True).stdout.split() else "eng"
-    out = []
-    for i, f in enumerate(sorted(os.listdir(pasta))):
-        achados = []
-        for neg in (False, True):  # texto branco com contorno: tenta normal e invertido
-            img = os.path.join(pasta, f)
-            if neg:
-                img2 = img + ".n.png"
-                sh("ffmpeg", "-v", "error", "-y", "-i", img, "-vf", "negate", img2)
-                img = img2
-            r = subprocess.run(["tesseract", img, "stdout", "--psm", "6", "-l", lang], capture_output=True, text=True, errors="replace")
-            for m in NUM_RE.finditer(r.stdout or ""):
-                v = float(m.group(1).replace(".", "").replace(",", ".")) if "," in m.group(1) else float(m.group(1).replace(".", ""))
-                achados.append((v, (m.group(2) or "").lower()))
-        for v, u in dict.fromkeys(achados):
-            if not out or (out[-1]["valor"], out[-1]["unidade"]) != (v, u) or i - out[-1]["t"] > 3:
-                out.append({"t": float(i), "valor": int(v) if v == int(v) else v, "unidade": u})
-    _sh.rmtree(os.path.dirname(pasta), ignore_errors=True)
+    pasta = tempfile.mkdtemp()
+    kt = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
+    leituras, i = [], 0  # [(t, {(valor, unidade)})]
+    while True:
+        b = p.stdout.read(LW_ * LH_ * 3)
+        if len(b) < LW_ * LH_ * 3:
+            break
+        rgb = np.frombuffer(b, np.uint8).reshape(LH_, LW_, 3)
+        claro = rgb.max(axis=2)
+        vistos = set()
+        for jeito, img in _variantes_ocr(rgb, claro, kt):
+            img = cv2.copyMakeBorder(img, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+            arq = os.path.join(pasta, f"q{i}{jeito}.png")
+            cv2.imwrite(arq, img)
+            vistos.update(_ler_tesseract(arq, lang))
+            os.remove(arq)
+        leituras.append((i / 3, vistos))
+        i += 1
+    p.wait()
+    _sh.rmtree(pasta, ignore_errors=True)
+    out, ultimo = [], {}
+    for k, (t, vs) in enumerate(leituras):
+        prox = leituras[k + 1][1] if k + 1 < len(leituras) else set()
+        for v, u in sorted(vs & prox, key=str):  # confirmado em 2 quadros seguidos
+            if (v, u) in ultimo and t - ultimo[(v, u)] <= 1:
+                ultimo[(v, u)] = t
+                continue
+            ultimo[(v, u)] = t
+            out.append({"t": round(t, 2), "valor": v, "unidade": u})
     return out
 
 

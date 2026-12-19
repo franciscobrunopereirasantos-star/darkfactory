@@ -173,6 +173,18 @@ if shutil.which("tesseract"):
     nums = worker.numeros_legenda(leg, 576, 1024, 0, 4)
     confere(any(n["valor"] == 5 and n["unidade"].startswith("litro") for n in nums or []),
             f"OCR achou o 5 LITROS da legenda gravada ({len(nums or [])} leitura(s))")
+    # caso difícil: fundo colorido mexendo, letra amarela com contorno sobre coluna amarela, frases trocando a cada
+    # 1,5 s e um selo parado com número no alto (não pode virar leitura)
+    dif = os.path.join(tmp, "dificil.mp4")
+    frases = ["E AI PESSOAL", "HOJE EU FUI", "PEGUEI UM BALDE", "BALDE DE 5 LITROS", "E NENHUM SAIU", "SABE POR QUE"]
+    dts = "".join(f",drawtext=fontfile='{fonte_ttf}':text='{f}':fontsize=38:fontcolor=0xffe14d:borderw=5:bordercolor=black:"
+                  f"x=(w-text_w)/2:y=650:enable='between(t,{k * 1.5},{k * 1.5 + 1.5})'" for k, f in enumerate(frases))
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=576x1024:r=30:d=9", "-vf",
+                    f"hue=s=0.6,drawtext=fontfile='{fonte_ttf}':text='CANAL 24':fontsize=28:fontcolor=white:x=20:y=40{dts}",
+                    "-pix_fmt", "yuv420p", dif], check=True)
+    nums = worker.numeros_legenda(dif, 576, 1024, 0, 9) or []
+    confere(any(n["valor"] == 5 and n["unidade"].startswith("litro") for n in nums) and not any(n["valor"] == 24 for n in nums),
+            f"OCR no caso difícil: 5 LITROS lido, selo parado ignorado ({len(nums)} leitura(s))")
 else:
     print("pula OCR: sem tesseract")
 
