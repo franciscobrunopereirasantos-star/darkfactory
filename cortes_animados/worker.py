@@ -367,12 +367,9 @@ def numeros_legenda(video, W, H, ini, dur, faixa=None):
         return None
     if not faixa:
         faixa = (legenda_queimada(video, W, H, dur, ini) or {}).get("faixa")
-    if faixa:
-        y0, y1 = max(0, faixa[0] - .015), min(1, faixa[1] + .015)
-    elif W / H < .8:
-        y0, y1 = .42, .95
-    else:
-        y0, y1 = .6, .97
+    if not faixa:  # sem legenda gravada medida: não há o que ler (a faixa fixa lia números do cenário)
+        return []
+    y0, y1 = max(0, faixa[0] - .015), min(1, faixa[1] + .015)
     yy, hh = int(y0 * H) // 2 * 2, max(8, int((y1 - y0) * H) // 2 * 2)
     LW_ = 1200
     LH_ = max(8, int(round(LW_ * hh / W / 2)) * 2)
