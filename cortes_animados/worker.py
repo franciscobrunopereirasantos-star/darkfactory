@@ -782,10 +782,16 @@ def ajustar(ini, fim, pal):
     return a, b, pal[i0:i1 + 1]
 
 
-def job_cortar(job, tmp):
+def nome_do_corte(job):
+    """corte-NN; no corte refeito ("Corrigir fala") usa o sufixo do próprio job, para não gravar por cima do corte anterior."""
     e = job["entrada"]
     n = int(e["ordem"])
-    nome = f"corte-{n:02d}"
+    return f"corte-{n:02d}-{job['id'][:8]}" if e.get("fala_corrigida") else f"corte-{n:02d}"
+
+
+def job_cortar(job, tmp):
+    e = job["entrada"]
+    nome = nome_do_corte(job)
     video = os.path.join(tmp, "original")
     baixar(e["video_url"], video)
     fprep, fpal, fsel = (os.path.join(tmp, x) for x in ("preparar.json", "palavras.json", "selos.png"))

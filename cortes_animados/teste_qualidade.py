@@ -191,5 +191,11 @@ if shutil.which("tesseract"):
 else:
     print("pula OCR: sem tesseract")
 
+# C6: corte refeito ("Corrigir fala") ganha o sufixo do próprio job; o corte normal continua corte-NN
+jid = "1234abcd-0000-4000-8000-000000000000"
+confere(worker.nome_do_corte({"id": jid, "entrada": {"ordem": 3}}) == "corte-03", "nome do corte normal: corte-03")
+confere(worker.nome_do_corte({"id": jid, "entrada": {"ordem": 3, "fala_corrigida": True}}) == "corte-03-1234abcd",
+        "nome do corte refeito: corte-03-1234abcd")
+
 print("\n" + ("TUDO OK" if not falhas else f"{len(falhas)} FALHA(S)"))
 sys.exit(1 if falhas else 0)
