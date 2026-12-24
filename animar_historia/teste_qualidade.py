@@ -36,7 +36,32 @@ ok(linhas[0].startswith("[00:00.0–"), "linha começa no tempo da 1ª palavra")
 ok(len(linhas) == 2, f"pausa longa quebra a linha (veio {len(linhas)})")
 ok(txt.endswith("\n"), "texto termina com quebra de linha")
 
-ok(w.TIPOS == ["historia_transcrever"], "o worker só pede historia_transcrever")
+ok(w.TIPOS == ["historia_transcrever", "historia_montar"], "o worker pede transcrever e montar")
+
+# ---- montagem (H4): só funções puras, sem ffmpeg
+import montar as m
+ok(m.num_js(3.0) == "3" and m.num_js(0.72) == "0.72" and m.num_js(44.13) == "44.13", "número como o JavaScript escreve")
+sb = {"corte_fim_audio_s": 10, "cenas": [{"id": "c01", "ini": 0.2, "fim": 4}, {"id": "c02", "ini": 4.5, "fim": 8},
+      {"id": "c03", "ini": 8, "fim": 9.5}, {"id": "fim", "ini": 10, "fim": 13}]}
+cenas, FIM, TOT = m.plano(sb, True)
+ok([c["id"] for c in cenas] == ["c01", "c02", "c03"], "cena depois do fim do áudio fica de fora")
+ok(cenas[0]["ini"] == 0 and cenas[0]["fim"] == 4.5 and cenas[-1]["fim"] == 10, "cenas coladas, do zero ao fim do áudio")
+ok(TOT == 13 and m.plano(sb, False)[2] == 10, "cartão final de 3 s só com crédito")
+try:
+    m.plano({"corte_fim_audio_s": 5, "cenas": [{"id": "x", "ini": 6, "fim": 8}]}, True)
+    ok(False, "história sem cena no áudio é recusada")
+except m.Invalido:
+    pass
+ass, n = m.legenda(cenas, [["vaca", 3.0, 3.3], ["voou.", 3.4, 3.8]], {"vaca@3": "VACA!"}, "@fonte", FIM)
+ok("VACA!" in ass and "@fonte" in ass and n == 3, "correção palavra@ini aplicada e crédito na legenda")
+ok(m.ass_texto("a{b}c\\d") == "a(b)cd", "texto sem comandos de legenda")
+ok(w.destino_do_arquivo("/t", "boca:c01").endswith("c01_b.png") and w.destino_do_arquivo("/t", "narrador:feliz").endswith("feliz.png"), "nomes dos arquivos da montagem")
+for ruim in ["../x", "cena:../../etc", "narrador:outro", "cena:"]:
+    try:
+        w.destino_do_arquivo("/t", ruim)
+        ok(False, f"nome de arquivo recusado: {ruim}")
+    except w.Recusado:
+        pass
 ok(w.ROTA == "/api/public/fabrica/animar-historia/worker/", "rota própria do Animar história")
 
 if erros:

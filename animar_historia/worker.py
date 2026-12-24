@@ -1,18 +1,23 @@
-# Worker de CPU do "Animar história" (DarkFactory), fase H2: corta o trecho escolhido e transcreve.
+# Worker de CPU do "Animar história" (DarkFactory): corta e transcreve (H2) e monta o vídeo (H4).
 # Pega jobs em /api/public/fabrica/animar-historia/worker/* (mesmo contrato dos Cortes Animados):
 #   historia_transcrever  baixa o vídeo enviado, mede a duração do arquivo inteiro, corta o trecho
 #                         [trecho_ini_s, trecho_fim_s], tira o áudio (16 kHz mono) e transcreve palavra a palavra
 #                         (parakeet local, CPU). Sobe trecho.mp4, audio.wav, palavras.json e transcricao.txt.
 #                         Os tempos das palavras contam do início do trecho.
+#   historia_montar       baixa o trecho, as imagens das cenas (e bocas fechadas) e as expressões do narrador pelos
+#                         links assinados em entrada.arquivos, monta o vídeo 1080x1920 (montar.py, igual ao do PC),
+#                         confere (sem tela preta, duração, áudio) e sobe video.mp4. Grátis: só CPU.
 # A história em cenas (IA de texto), a aprovação e o custo ficam no app. Aqui não há imagem, voz nem GPU.
 #
 # Uso: python animar_historia/worker.py          (fila real; precisa FABRICA_URL e FABRICA_WORKER_TOKEN)
 #      AH_SIMULADO=<pasta> python ...             (teste local: jobs em <pasta>/jobs/*.json, saídas em <pasta>/saida)
 # Repositório público: nada de fala, crédito, custo ou chave em log. Logs só com id, contagem e tempo.
-import json, os, subprocess, tempfile, threading, time, traceback, urllib.error, urllib.request, wave
+import json, os, re, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, wave
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # montar.py, ao lado
 
 BASE = os.environ.get("FABRICA_URL", "").rstrip("/")
 PREVIA = "https://id-preview--4717c145-2fba-4470-a632-b92b0097b283.lovable.app"
@@ -21,7 +26,7 @@ if os.environ.get("FABRICA_URL_PEDIDA", "").rstrip("/") == PREVIA:  # aceite na 
 TOKEN = os.environ.get("FABRICA_WORKER_TOKEN", "")
 MAX_MIN = float(os.environ.get("MAX_MINUTOS", "50"))
 SIM = os.environ.get("AH_SIMULADO")
-TIPOS = ["historia_transcrever"]
+TIPOS = ["historia_transcrever", "historia_montar"]
 ROTA = "/api/public/fabrica/animar-historia/worker/"
 
 
@@ -262,6 +267,52 @@ def job_transcrever(job, tmp):
     }
 
 
+# ---------------------------------------------------------------- historia_montar
+CHAVE_OK = re.compile(r"^(trecho|cena:[A-Za-z0-9_-]{1,20}|boca:[A-Za-z0-9_-]{1,20}|narrador:(falando|neutro|feliz|bravo|surpreso))$")
+
+
+def destino_do_arquivo(pasta, chave):
+    """trecho -> trecho.mp4; cena:c01 -> cenas/c01.png; boca:c01 -> cenas/c01_b.png; narrador:feliz -> narrador/feliz.png."""
+    if not CHAVE_OK.match(chave):
+        raise Recusado(f"arquivo de montagem com nome inesperado: {chave[:40]}")
+    if chave == "trecho":
+        return os.path.join(pasta, "trecho.mp4")
+    tipo, nome = chave.split(":", 1)
+    if tipo == "cena":
+        return os.path.join(pasta, "cenas", f"{nome}.png")
+    if tipo == "boca":
+        return os.path.join(pasta, "cenas", f"{nome}_b.png")
+    return os.path.join(pasta, "narrador", f"{nome}.png")
+
+
+def job_montar(job, tmp):
+    import montar
+    e = job["entrada"]
+    if e.get("modulo") != "animar_historia":
+        raise Recusado("job sem modulo animar_historia")
+    arquivos = e.get("arquivos") or {}
+    if "trecho" not in arquivos:
+        raise Recusado("a montagem veio sem o trecho do vídeo")
+    for sub in ("cenas", "narrador"):
+        os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+    for chave, url in arquivos.items():
+        baixar(url, destino_do_arquivo(tmp, chave))
+    log(f"  {len(arquivos)} arquivos baixados")
+    saida = os.path.join(tmp, "video.mp4")
+    t0 = time.time()
+    try:
+        res = montar.montar(e, tmp, saida)
+    except montar.Invalido as erro:
+        raise Recusado(str(erro))
+    problemas = montar.conferir(saida, res["duracao_s"])
+    log(f"  montado em {time.time() - t0:.0f}s: {res['cenas']} cenas, {res['duracao_s']} s, conferências: {len(problemas)} problema(s)")
+    if problemas:
+        raise RuntimeError("conferência do vídeo montado: " + "; ".join(problemas))
+    res["video_path"] = subir(job["id"], "video.mp4", saida, "video/mp4")
+    res["tamanho_mb"] = round(os.path.getsize(saida) / 1e6, 1)
+    return res
+
+
 # ---------------------------------------------------------------- laço principal
 def sinal_de_vida(job_id, parar):
     """A fábrica devolve à fila um job sem notícia há 10 min; avisa a cada 3 min que ainda está trabalhando."""
@@ -277,7 +328,12 @@ def main():
     feitos = 0
     log("tipos:", ",".join(TIPOS))
     while time.time() - inicio < MAX_MIN * 60:
-        job = api("pegar", {"tipos": TIPOS}).get("job")
+        # um tipo por vez: o site só entrega trabalho quando a lista pedida tem apenas tipos que ele conhece
+        job = None
+        for tipo in TIPOS:
+            job = api("pegar", {"tipos": [tipo]}).get("job")
+            if job:
+                break
         if not job:
             log("fila vazia")
             break
@@ -287,9 +343,12 @@ def main():
         threading.Thread(target=sinal_de_vida, args=(job["id"], parar), daemon=True).start()
         with tempfile.TemporaryDirectory() as tmp:
             try:
-                if job["tipo"] != "historia_transcrever":
+                if job["tipo"] == "historia_transcrever":
+                    res = job_transcrever(job, tmp)
+                elif job["tipo"] == "historia_montar":
+                    res = job_montar(job, tmp)
+                else:
                     raise Recusado(f"tipo de job desconhecido: {job['tipo']}")
-                res = job_transcrever(job, tmp)
                 api("concluir", {"job_id": job["id"], "status": "pronto", "resultado": res, "custo_usd": 0})
                 log("pronto em", round(time.time() - t0), "s")
             except Recusado as e:
